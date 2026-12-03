@@ -716,11 +716,15 @@ def run(y, x, ids, p, w1, w2, buffer, stats, activation_clamp, sw1=None, sw2=Non
             signature = (sequence, bs, limit, str(p.dtype), gradients, buffer.save_dispatched_x,
                          buffer.dispatch_rebuilder_factory is not None, buffer.shared_forward is not None,
                          buffer.shared_backward is not None, sw2.shape[-1] if shared else 0)
+            cost = buffer.flexbal_cost_ns
+            placement_args = {} if cost is None else {"cost_ns": cost}
+            if cost is not None:
+                signature += (cost,)
             planner_stream = buffer._planner_stream if parallel else caller
             with torch.npu.stream(planner_stream):
                 buffer._balance.rank_plan(ids, physical, mapping, workspace, buffer.max_recv_tokens,
                                           buffer.flexbal_proportional, call_signature("W8A8 forward", signature),
-                                          p, buffer.flexbal_fixed_owner)
+                                          p, buffer.flexbal_fixed_owner, **placement_args)
                 placement = DeviceRankPlan(physical, mapping, workspace, e, buffer.max_recv_tokens,
                                            buffer.flexbal_proportional, buffer.flexbal_fixed_owner, defer_status=parallel)
                 if parallel:

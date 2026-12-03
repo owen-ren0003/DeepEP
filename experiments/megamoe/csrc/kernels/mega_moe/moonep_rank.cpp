@@ -6,6 +6,7 @@
 #include "version/asc_devkit_version.h"
 #endif
 #include "basic_api/kernel_basic_intf.h"
+#include "common/moonep_cost_placement.hpp"
 #include "common/moonep_rank_layout.hpp"
 #if defined(__NPU_DEVICE__)
 #include "mc2_common/mc2_moe_context.hpp"
@@ -794,7 +795,8 @@ extern "C" __attribute__((visibility("default"))) void moonep_control_do(uint32_
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moonep_rank(
     GM_ADDR topk_idx, GM_ADDR peer_context, GM_ADDR dst, GM_ADDR physical_map, GM_ADDR work,
     int32_t rank, int32_t N, int32_t epn, int32_t capacity, uint64_t symmetric_offset, bool capture, bool proportional,
-    bool admit, uint64_t signature, GM_ADDR probabilities, int32_t topk, bool fp32, bool fixed_owner) {
+    bool admit, uint64_t signature, GM_ADDR probabilities, int32_t topk, bool fp32, bool fixed_owner,
+    int32_t row_ns, int32_t owner_replica_ns, int32_t worker_replica_ns, int32_t active_ns) {
 #if defined(__NPU_DEVICE__)
 #ifdef DEEPEP_MEGAMOE_TIMER
     uint64_t cycles[MegaMoeBalance::kRankMarkCount];
@@ -1179,7 +1181,36 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
         // the balance planner can reuse UB from offset 0 with a semantic name.
         AscendC::LocalTensor<int32_t> balance_ub =
             resource.ubBuf.template GetBufferByByte<int32_t>(0);
-        {
+        int32_t cost_move_count = -1;
+        if (row_ns > 0 && !fixed_owner) {
+            // One DMA reads the home-expert block of each destination row.
+            const int32_t stride = ((epn + 7) / 8) * 8;
+            AscendC::DataCopyExtParams copy_params(R, epn * kInt32Bytes, E * kInt32Bytes, 0, 0);
+            AscendC::DataCopyPadExtParams<int32_t> pad_params{false, 0, 0, 0};
+            AscendC::DataCopyPad(balance_ub, alloc_gm[0], copy_params, pad_params);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+            int32_t counts[MegaMoeBalance::kCostMaxMoves];
+            MegaMoeBalance::PlacementMove moves[MegaMoeBalance::kCostMaxMoves];
+            for (int32_t owner = 0; owner < R; ++owner) {
+                for (int32_t slot = 0; slot < epn; ++slot) {
+                    counts[owner * epn + slot] = balance_ub.GetValue(owner * stride + slot);
+                }
+            }
+            const MegaMoeBalance::RankPlacementCost cost{row_ns, owner_replica_ns, worker_replica_ns, active_ns};
+            cost_move_count = MegaMoeBalance::ChoosePlacementMoves(counts, epn, capacity, cost, moves);
+            if (cost_move_count >= 0) {
+                // The slots workspace is unused until allocation joins. The
+                // diagonal of the rank quota table is unused by MoonEP.
+                for (int32_t i = 0; i < cost_move_count; ++i) {
+                    AscendC::WriteGmByPassDCache(expert_offsets + 3 * i, moves[i].expert);
+                    AscendC::WriteGmByPassDCache(expert_offsets + 3 * i + 1, moves[i].worker);
+                    AscendC::WriteGmByPassDCache(expert_offsets + 3 * i + 2, moves[i].rows);
+                }
+                AscendC::WriteGmByPassDCache(z_gm.GetPhyAddr(0), -1 - cost_move_count);
+            }
+        }
+        if (cost_move_count < 0) {
             AscendC::DataCopyExtParams copy_params(
                 1,
                 static_cast<uint32_t>(R * kInt32Bytes),
@@ -1192,7 +1223,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
         }
 
-        for (int32_t iter = 0; iter < R * R; ++iter) {
+        for (int32_t iter = 0; cost_move_count < 0 && iter < R * R; ++iter) {
             int32_t surplus_rank = 0;
             int32_t deficit_rank = 0;
             int32_t max_balance = balance_ub.GetValue(0);
@@ -1228,6 +1259,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     RANK_STAMP(QUOTA_JOIN);
 
     {
+        const int32_t cost_moves = row_ns > 0 ? -1 - AscendC::ReadGmByPassDCache(z_gm.GetPhyAddr(0)) : -1;
         const int32_t s_alloc_row_bytes = ((epn * kInt32Bytes + 31) / 32) * 32;
         const int32_t s_alloc_row_elems = s_alloc_row_bytes / kInt32Bytes;
         const int32_t s_alloc_elems = s_alloc_row_elems * R;
@@ -1263,7 +1295,17 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
             }
 
-            {
+            if (cost_moves >= 0) {
+                for (int32_t i = 0; i < cost_moves; ++i) {
+                    const int32_t slot = AscendC::ReadGmByPassDCache(expert_offsets + 3 * i) - expert_base;
+                    if (slot < 0 || slot >= epn) continue;
+                    const int32_t worker = AscendC::ReadGmByPassDCache(expert_offsets + 3 * i + 1);
+                    const int32_t rows = AscendC::ReadGmByPassDCache(expert_offsets + 3 * i + 2);
+                    const int32_t local = owner_row_offset + slot;
+                    s_alloc_ub.SetValue(local, s_alloc_ub.GetValue(local) - rows);
+                    s_alloc_ub.SetValue(worker * s_alloc_row_elems + slot, rows);
+                }
+            } else {
                 AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::DataCopyExtParams copy_params(
                     1,
@@ -1281,7 +1323,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             // disjoint alloc_gm columns.  Inside one owner, follow MoonEP's
             // greedy policy: largest remaining destination quota first, then
             // largest remaining local expert segment.
-            for (int32_t iter = 0; iter < R + epn; ++iter) {
+            for (int32_t iter = 0; cost_moves < 0 && iter < R + epn; ++iter) {
                 int32_t target_rank = 0;
                 int32_t max_quota = quota_ub.GetValue(0);
                 for (int32_t r = 1; r < R; ++r) {
@@ -2050,6 +2092,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
 extern "C" __attribute__((visibility("default"))) void moonep_rank_do(
     uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped, uint8_t* slots,
     uint8_t* work, int32_t rank, int32_t n, int32_t home, int32_t capacity, uint64_t offset, bool capture, bool proportional,
-    bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32, bool fixed_owner) {
-    mega_moe_moonep_rank<<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity, offset, capture, proportional, admit, signature, probabilities, topk, fp32, fixed_owner);
+    bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32, bool fixed_owner,
+    int32_t row_ns, int32_t owner_replica_ns, int32_t worker_replica_ns, int32_t active_ns) {
+    mega_moe_moonep_rank<<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity,
+        offset, capture, proportional, admit, signature, probabilities, topk, fp32, fixed_owner,
+        row_ns, owner_replica_ns, worker_replica_ns, active_ns);
 }

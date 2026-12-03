@@ -50,7 +50,8 @@ PYBIND11_MODULE(_C, module)
         .def("rank_outputs", &BalancePlan::rank_outputs, py::arg("ids"), py::arg("capture") = false)
         .def("rank_plan", &BalancePlan::rank_plan, py::arg("ids"), py::arg("physical"), py::arg("mapping"),
              py::arg("work"), py::arg("capacity"), py::arg("proportional") = false,
-             py::arg("signature") = c10::nullopt, py::arg("probabilities") = c10::nullopt, py::arg("fixed_owner") = false)
+             py::arg("signature") = c10::nullopt, py::arg("probabilities") = c10::nullopt, py::arg("fixed_owner") = false,
+             py::arg("cost_ns") = std::vector<int64_t>{})
         .def("publish_mx", &BalancePlan::publish_mx, py::arg("w1"), py::arg("w2"), py::arg("s1"),
              py::arg("s2"), py::arg("mapping"), py::arg("admission") = c10::nullopt,
              py::arg("publication_epoch") = 0)

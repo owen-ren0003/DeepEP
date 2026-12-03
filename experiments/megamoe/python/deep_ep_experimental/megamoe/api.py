@@ -143,6 +143,7 @@ class SymmBuffer:
         backward_combine: str | None = None,
         route_weight_before_quant: bool = False,
         variable_token_counts: bool = False,
+        flexbal_cost_ns: tuple[int, int, int, int] | None = None,
     ):
         import torch
         import torch.distributed as dist
@@ -157,6 +158,7 @@ class SymmBuffer:
         if gmm1_save_type is None:
             gmm1_save_type = "mxfp8" if w8a8_training else "bf16"
         error = None
+        placement_cost = None
         try:
             udma_available = need_grad and hasattr(_extension(), "training_udma_qps")
             if udma_available:
@@ -202,6 +204,14 @@ class SymmBuffer:
             if flexbal and (not w8a8_training or size != 8 or num_experts // size > 32
                             or hidden % 256 or intermediate_hidden % 256 or max_recv_tokens is None):
                 raise ValueError("W8A8 FlexBal requires EP8, up to 32 home experts, H/F aligned to 256 and max_recv_tokens")
+            if flexbal_cost_ns is not None:
+                if not flexbal or flexbal_fixed_owner:
+                    raise ValueError("flexbal_cost_ns requires online W8A8 FlexBal")
+                if not isinstance(flexbal_cost_ns, (tuple, list)) or len(flexbal_cost_ns) != 4:
+                    raise ValueError("flexbal_cost_ns requires row, owner replica, worker replica and replica-path nanoseconds")
+                for index, value in enumerate(flexbal_cost_ns):
+                    integer("flexbal_cost_ns", value, 1 if index == 0 else 0, (1 << 31) - 1)
+                placement_cost = tuple(flexbal_cost_ns)
             if fuse_shared_and_redispatch:
                 if not w8a8_training or num_shared_experts != 1:
                     raise ValueError("Fused shared and redispatch requires one W8A8 training shared expert")
@@ -273,6 +283,7 @@ class SymmBuffer:
             udma_stages,
             route_weight_before_quant,
             variable_token_counts,
+            placement_cost,
         )
         collective_check(group, "configuration", error, config)
         ext = _extension()
@@ -336,6 +347,7 @@ class SymmBuffer:
         self.flexbal_proportional = flexbal_proportional
         self.flexbal_fixed_owner = flexbal_fixed_owner
         self.flexbal_owner_push = flexbal_owner_push
+        self.flexbal_cost_ns = placement_cost
         self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
         self.dispatch_rebuilder_factory = None
         self._balance = self.last_plan = None
