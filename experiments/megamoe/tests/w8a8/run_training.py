@@ -30,7 +30,8 @@ def arguments():
     parser.add_argument("--flexbal-fixed-owner", action="store_true")
     parser.add_argument("--flexbal-owner-push", action="store_true", help="Use the experimental forward MX replica owner push")
     parser.add_argument("--flexbal-proportional", action="store_true")
-    parser.add_argument("--flexbal-cost-ns", type=int, nargs=4, metavar=("ROW", "OWNER", "WORKER", "ACTIVE"))
+    parser.add_argument("--flexbal-cost-ns", type=int, nargs="+", metavar="NS",
+                        help="Row, owner replica, worker replica, replica-path and optional uncertainty costs")
     parser.add_argument("--fuse-shared-and-redispatch", action="store_true")
     parser.add_argument("--routes", type=Path, help="Replay logical [rank,token,topk] NPY or [microbatch,rank,token,topk] NPZ routes")
     parser.add_argument("--compare-fixed-dw", action="store_true", help="Compare each home gradient to the unsplit W8A8 reference")

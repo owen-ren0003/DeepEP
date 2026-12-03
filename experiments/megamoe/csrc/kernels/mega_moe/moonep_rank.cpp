@@ -796,7 +796,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     GM_ADDR topk_idx, GM_ADDR peer_context, GM_ADDR dst, GM_ADDR physical_map, GM_ADDR work,
     int32_t rank, int32_t N, int32_t epn, int32_t capacity, uint64_t symmetric_offset, bool capture, bool proportional,
     bool admit, uint64_t signature, GM_ADDR probabilities, int32_t topk, bool fp32, bool fixed_owner,
-    int32_t row_ns, int32_t owner_replica_ns, int32_t worker_replica_ns, int32_t active_ns) {
+    int32_t row_ns, int32_t owner_replica_ns, int32_t worker_replica_ns, int32_t active_ns, int32_t uncertainty_ns) {
 #if defined(__NPU_DEVICE__)
 #ifdef DEEPEP_MEGAMOE_TIMER
     uint64_t cycles[MegaMoeBalance::kRankMarkCount];
@@ -1197,7 +1197,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
                     counts[owner * epn + slot] = balance_ub.GetValue(owner * stride + slot);
                 }
             }
-            const MegaMoeBalance::RankPlacementCost cost{row_ns, owner_replica_ns, worker_replica_ns, active_ns};
+            const MegaMoeBalance::RankPlacementCost cost{row_ns, owner_replica_ns, worker_replica_ns, active_ns,
+                                                        uncertainty_ns};
             cost_move_count = MegaMoeBalance::ChoosePlacementMoves(counts, epn, capacity, cost, moves);
             if (cost_move_count >= 0) {
                 // The slots workspace is unused until allocation joins. The
@@ -2093,8 +2094,8 @@ extern "C" __attribute__((visibility("default"))) void moonep_rank_do(
     uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped, uint8_t* slots,
     uint8_t* work, int32_t rank, int32_t n, int32_t home, int32_t capacity, uint64_t offset, bool capture, bool proportional,
     bool admit, uint64_t signature, uint8_t* probabilities, int32_t topk, bool fp32, bool fixed_owner,
-    int32_t row_ns, int32_t owner_replica_ns, int32_t worker_replica_ns, int32_t active_ns) {
+    int32_t row_ns, int32_t owner_replica_ns, int32_t worker_replica_ns, int32_t active_ns, int32_t uncertainty_ns) {
     mega_moe_moonep_rank<<<blocks, 216 * 1024, stream>>>(ids, peers, mapped, slots, work, rank, n, home, capacity,
         offset, capture, proportional, admit, signature, probabilities, topk, fp32, fixed_owner,
-        row_ns, owner_replica_ns, worker_replica_ns, active_ns);
+        row_ns, owner_replica_ns, worker_replica_ns, active_ns, uncertainty_ns);
 }

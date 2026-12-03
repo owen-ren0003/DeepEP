@@ -143,7 +143,7 @@ class SymmBuffer:
         backward_combine: str | None = None,
         route_weight_before_quant: bool = False,
         variable_token_counts: bool = False,
-        flexbal_cost_ns: tuple[int, int, int, int] | None = None,
+        flexbal_cost_ns: tuple[int, ...] | None = None,
     ):
         import torch
         import torch.distributed as dist
@@ -207,8 +207,8 @@ class SymmBuffer:
             if flexbal_cost_ns is not None:
                 if not flexbal or flexbal_fixed_owner:
                     raise ValueError("flexbal_cost_ns requires online W8A8 FlexBal")
-                if not isinstance(flexbal_cost_ns, (tuple, list)) or len(flexbal_cost_ns) != 4:
-                    raise ValueError("flexbal_cost_ns requires row, owner replica, worker replica and replica-path nanoseconds")
+                if not isinstance(flexbal_cost_ns, (tuple, list)) or len(flexbal_cost_ns) not in (4, 5):
+                    raise ValueError("flexbal_cost_ns requires four costs and accepts a fifth uncertainty in nanoseconds")
                 for index, value in enumerate(flexbal_cost_ns):
                     integer("flexbal_cost_ns", value, 1 if index == 0 else 0, (1 << 31) - 1)
                 placement_cost = tuple(flexbal_cost_ns)

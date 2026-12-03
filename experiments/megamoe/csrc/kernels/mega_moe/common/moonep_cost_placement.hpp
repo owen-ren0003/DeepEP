@@ -13,6 +13,7 @@ struct RankPlacementCost {
     int32_t ownerReplicaNs;
     int32_t workerReplicaNs;
     int32_t activeNs;
+    int32_t uncertaintyNs = 0;
 };
 
 struct PlacementMove {
@@ -70,6 +71,8 @@ COST_INLINE int32_t ChoosePlacementMoves(int32_t* counts, int32_t home, int32_t 
     if (target > capacity) return -1;
     int64_t bestTime = PlacementTime(loads, padded, sends, accepts, capacity, cost, false);
     int32_t best = bestTime >= 0 ? 0 : -1;
+    int64_t balancedTime = bestTime;
+    int32_t balanced = best;
 
     for (int i = 0; i < kCostRanks * home; ++i) {
         int owner = 0;
@@ -101,11 +104,18 @@ COST_INLINE int32_t ChoosePlacementMoves(int32_t* counts, int32_t home, int32_t 
         moves[i] = {expert, worker, rows};
 
         const int64_t time = PlacementTime(loads, padded, sends, accepts, capacity, cost, true);
-        if (time >= 0 && (bestTime < 0 || time < bestTime)) {
-            bestTime = time;
-            best = i + 1;
+        if (time >= 0) {
+            balancedTime = time;
+            balanced = i + 1;
+            if (bestTime < 0 || time < bestTime) {
+                bestTime = time;
+                best = i + 1;
+            }
         }
     }
+    // Once the replica path is profitable, retain the most balanced plan
+    // when the expected benefit of stopping earlier is below model resolution.
+    if (cost.uncertaintyNs > 0 && best > 0 && balancedTime - bestTime <= cost.uncertaintyNs) return balanced;
     return best;
 }
 

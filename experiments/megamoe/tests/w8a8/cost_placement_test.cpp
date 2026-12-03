@@ -63,6 +63,12 @@ int main()
     const Counts multiple{2420, 124, 650, 720, 856, 912, 1080, 1430};
     assert(CheckPlacement(multiple, 1, 8192, {1000, 480000, 70000, 60000}) == 1);
 
+    const int32_t twin[kCostRanks]{39322, 27000, 39322, 31000, 31000, 31000, 31750, 31750};
+    counts = {};
+    for (int rank = 0; rank < kCostRanks; ++rank) counts[rank * 8] = twin[rank];
+    assert(CheckPlacement(counts, 8, 71168, {533, 189180, 108134, 496463}) == 5);
+    assert(CheckPlacement(counts, 8, 71168, {533, 189180, 108134, 496463, 136448}) == 7);
+
     std::mt19937 rng(1234);
     for (const int home : {1, 8, 16, 32}) {
         for (int sample = 0; sample < 1000; ++sample) {
