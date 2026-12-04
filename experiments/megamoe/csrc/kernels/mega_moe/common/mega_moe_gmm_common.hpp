@@ -34,9 +34,22 @@ constexpr uint32_t L1_TILE_K = 256U;
 template <bool IsA8W4, typename C>
 struct BlockMmadSelector;
 
+template <typename ElementA, typename ElementB, typename ElementC,
+          typename ElementMxScaleA, typename ElementMxScaleB, bool IsWeightNZ>
+struct MxMatmulKey {
+    using ElementAType = ElementA;
+    using ElementBType = ElementB;
+    using ElementCType = ElementC;
+    using ElementMxScaleAType = ElementMxScaleA;
+    using ElementMxScaleBType = ElementMxScaleB;
+    static constexpr bool IS_WEIGHT_NZ = IsWeightNZ;
+};
+
 template <typename C>
 struct BlockMmadSelector<false, C> {
-    using type = CatlassMxMatmul<C>;
+    using type = CatlassMxMatmul<MxMatmulKey<typename C::ElementAType, typename C::ElementBType,
+                                             typename C::ElementCType, typename C::ElementMxScaleAType,
+                                             typename C::ElementMxScaleBType, C::IS_WEIGHT_NZ>>;
 };
 
 // A8W4 execution uses CatlassGmm1/Gmm2 directly; only tiling metadata is shared.
