@@ -10,6 +10,7 @@
 #include "catlass_gmm/mega_moe_w8a8_catlass_backward.hpp"
 #include "common/mega_moe_w8a8_backward_params.hpp"
 #include "common/mega_moe_w8a8_dz_ready.hpp"
+#include "common/mega_moe_w8a8_early_dx.hpp"
 #include "common/mega_moe_gradient_tiles.hpp"
 #include "common/w8a8_replica.hpp"
 #include "epilogue/block_epilogue_mx_quant_backward.hpp"
@@ -436,10 +437,17 @@ private:
     __aicore__ inline WavePlan LoadWavePlan(uint32_t expert, uint32_t rows, uint32_t precedingTiles) const;
     __aicore__ inline void DispatchTiles();
     __aicore__ inline void ConsumeGradientTile(uint32_t expert, uint32_t row, uint32_t rows, uint32_t col,
-                                               uint32_t columns);
+                                               uint32_t columns, bool publishEarlyDx);
     __aicore__ inline void RecomputeGateUp(bool waitForReplay);
     __aicore__ inline void ComputeOutputTiles(bool backward);
     __aicore__ inline void ComputeOutputExpert(bool backward, uint32_t e);
+    __aicore__ inline Gemm::Params MakeOutputParams(bool backward, uint32_t e, uint32_t rows) const;
+    __aicore__ inline bool UsesEarlyGuestDx(uint32_t e, uint32_t rows) const;
+    __aicore__ inline bool TryRunEarlyGuestDx(uint32_t e, uint32_t rows, bool& weightsReady);
+    EarlyDxCursor earlyDx_;
+#ifdef DEEPEP_MEGAMOE_TIMER
+    uint32_t earlyDxJobs_ = 0;
+#endif
     __aicore__ inline uint32_t FirstDxDw2Job(uint32_t expert, bool dx) const;
     // FlexBal stores replicas in the second half. Visit that half first on
     // receiver ranks. Tensor offsets and per-expert flags always use physical IDs.
