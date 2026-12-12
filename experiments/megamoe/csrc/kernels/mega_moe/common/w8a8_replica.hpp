@@ -65,6 +65,14 @@ struct MxReplica {
     {
         return desc && slot >= desc[kHomeExperts];
     }
+    __aicore__ inline bool AllStripesReady(uint32_t matrix, uint32_t slot, uint32_t stripes) const
+    {
+        if (!IsReplicaSlot(slot)) return true;
+        for (uint32_t worker = 0; worker < desc[kAicWorkers]; ++worker) {
+            if (ReadGmByPassDCache(Line(matrix, slot, worker)) < static_cast<int32_t>(stripes)) return false;
+        }
+        return true;
+    }
     __aicore__ inline uint32_t Wait(uint32_t matrix, uint32_t slot, uint32_t stripes) const
     {
         if (!IsReplicaSlot(slot)) return UINT32_MAX;

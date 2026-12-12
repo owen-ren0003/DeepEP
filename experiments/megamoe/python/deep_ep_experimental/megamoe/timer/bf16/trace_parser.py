@@ -32,6 +32,8 @@ _BACKWARD_TASK_NAMES = {
     ("AIV_BW_COMBINE", 0x4232): "AIV_BW_COMBINE_LOCAL",
     ("AIV_BW_COMBINE", 0x4233): "AIV_BW_COMBINE_MTE",
     ("AIC_BW_DX", 0x4234): "AIC_BW_DX_COLUMN_READY",
+    ("AIC_BW_DX", 0x4235): "AIC_BW_DX_EARLY_GUEST_FIRST",
+    ("AIC_BW_DX", 0x4236): "AIC_BW_DX_EARLY_GUEST_COUNT",
 }
 
 
@@ -133,6 +135,9 @@ def decode(path, rank):
             if name == "AIV_OWNER_W1_PUSH" and task.get("task_flags") == 0x4712:
                 name = "AIV_REPLICA_UDMA_RETIRE"
             name = _BACKWARD_TASK_NAMES.get((name, task.get("task_flags")), name)
+            if name == "AIC_BW_DX_EARLY_GUEST_COUNT":
+                task["coordinate_system"] = "job_count"
+                task["job_count"] = task["row_count"]
             if "_BW_SHARED_" in name and "expert_id" in task:
                 task.pop("expert_id")
                 task["coordinate_system"] = "local_tokens"
