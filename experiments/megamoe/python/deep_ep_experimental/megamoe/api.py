@@ -154,6 +154,7 @@ class SymmBuffer:
         flexbal: bool = False,
         flexbal_proportional: bool = False,
         flexbal_fixed_owner: bool = False,
+        flexbal_cost_ns: tuple[int, ...] | None = None,
         flexbal_owner_push: bool = False,
         symmetric_weight_layers: int = 0,
         fuse_shared_and_redispatch: bool = False,
@@ -190,6 +191,7 @@ class SymmBuffer:
         if gmm1_save_type is None:
             gmm1_save_type = "mxfp8" if w8a8_training else "bf16"
         error = None
+        placement_cost = None
         try:
             stage_transport = bf16 or mma_type == "fp8xfp8"
             udma_available = stage_transport and hasattr(_extension(), "training_udma_qps")
@@ -236,6 +238,17 @@ class SymmBuffer:
             if flexbal and (not w8a8_training or num_experts // size > 32
                             or hidden % 256 or intermediate_hidden % 256 or max_recv_tokens is None):
                 raise ValueError("FlexBal requires W8A8 training, up to 32 home experts, H/F aligned to 256 and max_recv_tokens")
+            if flexbal_cost_ns is not None:
+                if not flexbal or size != 8 or flexbal_fixed_owner:
+                    raise ValueError("flexbal_cost_ns requires EP8 FlexBal without fixed owner")
+                if not isinstance(flexbal_cost_ns, (tuple, list)) or len(flexbal_cost_ns) not in (4, 5):
+                    raise ValueError("flexbal_cost_ns requires four or five integer costs in ns")
+                placement_cost = tuple(
+                    integer("flexbal_cost_ns", value, 1 if i == 0 else 0, (1 << 31) - 1)
+                    for i, value in enumerate(flexbal_cost_ns)
+                )
+                if len(placement_cost) == 4:
+                    placement_cost += (0,)
             if fuse_shared_and_redispatch:
                 if not flexbal or num_shared_experts != 1:
                     raise ValueError("FlexBal fused shared and redispatch requires one W8A8 training shared expert")
@@ -326,7 +339,7 @@ class SymmBuffer:
         )
         if flexbal:
             config += (shared_weight_quant, flexbal_proportional, flexbal_fixed_owner,
-                       flexbal_owner_push, fuse_shared_and_redispatch)
+                       flexbal_owner_push, fuse_shared_and_redispatch, placement_cost)
         # QP weights can differ by rank. They change local read ownership, not the shared window layout.
         collective_check(group, "configuration", error, config)
         ext = _extension()
@@ -391,6 +404,7 @@ class SymmBuffer:
             self._shared_weight_quant = shared_weight_quant
             self.flexbal_proportional = flexbal_proportional
             self.flexbal_fixed_owner = flexbal_fixed_owner
+            self.flexbal_cost_ns = placement_cost
             self.flexbal_owner_push = flexbal_owner_push
             self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
             self.dispatch_rebuilder_factory = None
@@ -473,7 +487,10 @@ class SymmBuffer:
             try:
                 self._balance = ext.BalancePlan(address, capacity, balance_offset, self._runtime.rank, size,
                                                 self.x, hidden, intermediate_hidden, home, home)
-                self._balance.enable_rank_planner()
+                if placement_cost is None:
+                    self._balance.enable_rank_planner()
+                else:
+                    self._balance.enable_rank_planner(cost_ns=placement_cost)
             except Exception as failure:
                 error = str(failure)
             try:

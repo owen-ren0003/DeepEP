@@ -22,7 +22,9 @@ extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* dest
 
 extern "C" void moonep_rank_do(uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped,
                                uint8_t* slots, uint8_t* work, int32_t rank, int32_t world, int32_t routes, int32_t home,
-                               int32_t capacity, uint64_t offset, bool capture, bool proportional, bool fixed_owner);
+                               int32_t capacity, uint64_t offset, bool capture, bool proportional, bool fixed_owner,
+                               int32_t row_ns, int32_t owner_replica_ns, int32_t worker_replica_ns,
+                               int32_t active_ns, int32_t uncertainty_ns);
 
 namespace deepep::megamoe::bf16 {
 namespace {
@@ -146,15 +148,26 @@ std::tuple<torch::Tensor, torch::Tensor> BalancePlan::moonep_plus(torch::Tensor 
     return {destinations, copies};
 }
 
-void BalancePlan::enable_rank_planner()
+void BalancePlan::enable_rank_planner(const std::vector<int64_t>& cost_ns)
 {
     CheckAlive();
+    std::array<int32_t, 5> cost{};
+    if (!cost_ns.empty()) {
+        TORCH_CHECK(config_.world == MegaMoeBalance::kMoonEpWorld &&
+                    (cost_ns.size() == 4 || cost_ns.size() == 5) && cost_ns[0] > 0,
+                    "cost placement requires EP8 and four or five costs with positive row cost");
+        for (size_t i = 0; i < cost_ns.size(); ++i) {
+            TORCH_CHECK(cost_ns[i] >= 0 && cost_ns[i] <= INT32_MAX, "invalid rank placement cost");
+            cost[i] = static_cast<int32_t>(cost_ns[i]);
+        }
+    }
     const uint64_t offset = config_.baseOffset + layout_.totalBytes;
     const auto bytes = rank_planner_window_size(config_.world, config_.home);
     TORCH_CHECK(!rank_enabled_ && config_.home == config_.replicas &&
                 offset + bytes <= uint64_t(capacity_bytes_), "invalid rank planner window");
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(address_ + offset),
                                        bytes, 0, bytes));
+    placement_cost_ns_ = cost;
     rank_enabled_ = true;
 }
 
@@ -196,6 +209,7 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
 #ifdef DEEPEP_MEGAMOE_TIMER
     capture = work.numel() == ws.size + MegaMoeBalance::kRankTimerInts;
 #endif
+    TORCH_CHECK(!fixed_owner || !placement_cost_ns_[0], "fixed owner and cost placement are mutually exclusive");
     TORCH_CHECK(rank_enabled_ && capacity >= ids.numel() && capacity <= INT32_MAX && ids.numel() > 0 &&
                 ids.numel() <= INT32_MAX / config_.world && ids.size(1) > 0 && ids.size(1) <= 32 &&
                 ids.sizes() == physical.sizes() && (work.numel() == ws.size || capture),
@@ -206,7 +220,9 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
     for (const auto* t : {&ids, &physical, &map, &work, &context_}) Record(*t);
     moonep_rank_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(ids), Ptr(context_), Ptr(physical),
                    Ptr(map), Ptr(work), config_.rank, config_.world, ids.numel(), config_.home, capacity,
-                   config_.baseOffset + layout_.totalBytes, capture, proportional, fixed_owner);
+                   config_.baseOffset + layout_.totalBytes, capture, proportional, fixed_owner,
+                   placement_cost_ns_[0], placement_cost_ns_[1], placement_cost_ns_[2], placement_cost_ns_[3],
+                   placement_cost_ns_[4]);
 }
 
 void BalancePlan::publish_mx(torch::Tensor w1, torch::Tensor w2, torch::Tensor s1, torch::Tensor s2,

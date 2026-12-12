@@ -26,6 +26,8 @@ def arguments():
     parser.add_argument("--routing-mode", choices=("balanced", "random", "imbalanced", "rank-balanced-random", "rank-balanced-empty", "rank-balanced-tails"), default="balanced")
     parser.add_argument("--flexbal", action="store_true")
     parser.add_argument("--flexbal-fixed-owner", action="store_true")
+    parser.add_argument("--flexbal-cost-ns", type=int, nargs="+",
+                        help="EP8 row, owner, worker, active and optional uncertainty costs in ns")
     parser.add_argument("--flexbal-owner-push", action="store_true", help="Use the experimental forward MX replica owner push")
     parser.add_argument("--flexbal-proportional", action="store_true")
     parser.add_argument("--fuse-shared-and-redispatch", action="store_true")
@@ -235,6 +237,7 @@ def main():
             flexbal=args.flexbal,
             flexbal_proportional=args.flexbal_proportional,
             flexbal_fixed_owner=args.flexbal_fixed_owner,
+            flexbal_cost_ns=args.flexbal_cost_ns,
             flexbal_owner_push=args.flexbal_owner_push,
             fuse_shared_and_redispatch=args.flexbal and args.fuse_shared_and_redispatch,
             forward_dispatch=args.forward_dispatch,

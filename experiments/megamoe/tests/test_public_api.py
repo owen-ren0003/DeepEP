@@ -121,12 +121,13 @@ def test_w8a8_entry_selects_flexbal_only_when_enabled(backend, monkeypatch, flex
 
 
 @pytest.mark.parametrize(
-    "world,ranks_per_node,expected",
-    [(2, None, 2), (3, 1, 1), (4, None, 4), (8, 8, 8), (9, None, 0),
-     (16, 8, 8), (32, 8, 8), (64, 8, 8), (128, 8, 8)],
+    "world,ranks_per_node,expected,costs",
+    [(2, None, 2, None), (3, 1, 1, None), (4, None, 4, None), (8, 8, 8, None), (9, None, 0, None),
+     (16, 8, 8, None), (32, 8, 8, None), (64, 8, 8, None), (128, 8, 8, None),
+     (8, 8, 8, (533, 189180, 108134, 496463)), (8, 8, 8, [533, 189180, 108134, 496463, 136448])],
 )
 @pytest.mark.parametrize("fused", [False, True])
-def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ranks_per_node, expected, fused):
+def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ranks_per_node, expected, costs, fused):
     import torch
 
     def gather(output, value, **kwargs):
@@ -156,7 +157,7 @@ def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ran
     buffer = api.SymmBuffer(
         backend.buffer.group, world * 3, 17, 2, 1024, 256, mma_type="fp8xfp8", need_grad=True,
         ranks_per_node=ranks_per_node, flexbal=True, flexbal_proportional=True, max_recv_tokens=64,
-        num_shared_experts=int(fused), fuse_shared_and_redispatch=fused,
+        num_shared_experts=int(fused), fuse_shared_and_redispatch=fused, flexbal_cost_ns=costs,
     )
     try:
         assert buffer.ranks_per_node == expected
@@ -164,13 +165,51 @@ def test_w8a8_flexbal_uses_the_group_world_size(backend, monkeypatch, world, ran
         backend.ext.bf16_balance_buffer_size.assert_called_once_with(world, 1024, 256, 3, 3)
         backend.ext.w8a8_training_buffer_size.assert_called_once_with(world, 6, 17, 2, 1024, False)
         assert backend.ext.BalancePlan.call_args.args[3:5] == (world - 1, world)
-        buffer._balance.enable_rank_planner.assert_called_once()
+        if costs is None:
+            assert buffer.flexbal_cost_ns is None
+            buffer._balance.enable_rank_planner.assert_called_once_with()
+        else:
+            normalized = tuple(costs) + ((0,) if len(costs) == 4 else ())
+            assert buffer.flexbal_cost_ns == normalized
+            buffer._balance.enable_rank_planner.assert_called_once_with(cost_ns=normalized)
         backend.ext.W8A8BackwardPlan.assert_called_once()
         assert buffer._prepare_w8a8_backward(buffer.x) is backend.ext.W8A8BackwardPlan.return_value
         assert buffer._udma_stages == 31 and buffer._w8a8_standalone
         assert buffer._p1_udma_replica_pipeline is fused
     finally:
         buffer.destroy()
+
+
+@pytest.mark.parametrize("world,flexbal,fixed,costs", [
+    (16, True, False, (1, 0, 0, 0)), (8, False, False, (1, 0, 0, 0)), (8, True, True, (1, 0, 0, 0)),
+    (8, True, False, ()), (8, True, False, (1, 2, 3)), (8, True, False, (1, 2, 3, 4, 5, 6)),
+    (8, True, False, (0, 1, 2, 3)), (8, True, False, (1, -1, 2, 3)), (8, True, False, (1, 2, 3, 4, -1)),
+    (8, True, False, (True, 1, 1, 1)), (8, True, False, (1, 1, 1 << 31, 1)),
+])
+def test_cost_placement_rejected_before_allocating(backend, world, flexbal, fixed, costs):
+    def gather(output, value, **kwargs):
+        output[:] = [value] * world
+
+    backend.dist.get_world_size = lambda _: world
+    backend.dist.all_gather_object = gather
+    with pytest.raises(ValueError, match="flexbal_cost_ns"):
+        api.SymmBuffer(backend.buffer.group, world * 3, 17, 2, 1024, 256, mma_type="fp8xfp8",
+                       need_grad=True, flexbal=flexbal, max_recv_tokens=64, flexbal_fixed_owner=fixed,
+                       flexbal_cost_ns=costs)
+
+
+def test_cost_placement_requires_identical_costs_on_all_ranks(backend):
+    def disagree(output, value, **kwargs):
+        error, signature = value
+        assert error is None and signature[-1] == (1, 2, 3, 4, 0)
+        output[:] = [value] * 8
+        output[-1] = (None, signature[:-1] + (None,))
+
+    backend.dist.get_world_size = lambda _: 8
+    backend.dist.all_gather_object = disagree
+    with pytest.raises(ValueError, match="ranks disagree"):
+        api.SymmBuffer(backend.buffer.group, 24, 17, 2, 1024, 256, mma_type="fp8xfp8",
+                       need_grad=True, flexbal=True, max_recv_tokens=64, flexbal_cost_ns=(1, 2, 3, 4))
 
 
 @pytest.fixture
