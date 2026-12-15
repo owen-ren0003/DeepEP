@@ -534,7 +534,7 @@ __aicore__ inline void FusedTrain::ComputeDBTiles()
     // L52 + L78: Rotate routed dHp past Shared dHp's tiles (2*cols when SplitSharedDhp is active)
     // so idle AICs absorb the first routed expert without core collision.
     const uint32_t sharedDhpTiles =
-        (a.shared.w1 && a.shared.mxDy.data && !a.shared.recompute && a.saveMode == kSaveMxFp8 && a.tokens <= 512U)
+        (a.shared.f && a.shared.mxDy.data && !a.shared.recompute && a.saveMode == kSaveMxFp8 && a.tokens <= 512U)
             ? (SplitSharedDhp() ? (2U * ((a.shared.f + 255U) / 256U))
                                 : (((a.shared.m + 255U) / 256U) * ((a.shared.f + 255U) / 256U)))
             : 0U;
@@ -653,7 +653,7 @@ __aicore__ inline bool FusedTrain::SplitSharedDhp() const
 {
     const auto& s = a.shared;
     const uint32_t cols = (s.f + 255U) / 256U;
-    return s.w1 && s.mxDy.data && !s.recompute && a.saveMode == kSaveMxFp8 &&
+    return s.f && s.mxDy.data && !s.recompute && a.saveMode == kSaveMxFp8 &&
            s.m > 128U && s.m <= 256U && (2U * cols <= GetBlockNum());
 }
 
@@ -673,7 +673,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     const uint32_t worker = VCore() / 2, sub = VCore() % 2, workers = GetBlockNum();
     uint32_t precedingTiles = 0;
     const uint32_t sharedDhpTiles =
-        (a.shared.w1 && a.shared.mxDy.data && !a.shared.recompute && a.saveMode == kSaveMxFp8 && a.tokens <= 512U)
+        (a.shared.f && a.shared.mxDy.data && !a.shared.recompute && a.saveMode == kSaveMxFp8 && a.tokens <= 512U)
             ? (SplitSharedDhp() ? (2U * ((a.shared.f + 255U) / 256U))
                                 : (((a.shared.m + 255U) / 256U) * ((a.shared.f + 255U) / 256U)))
             : 0U;
@@ -1177,7 +1177,7 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
     // chains ALL 27 weight-gradient matrices (dW2 + dW1 + Shared dSW2/dSW1) in ONE persistent L0C2 session!
     const bool allDxFirstL0C2 = [&]() __aicore__ -> bool {
         if (a.fp32WeightGrad || a.transposeWeightGrad || a.tokens > 512U) return false;
-        if (a.shared.w1 && a.shared.m > 512U) return false;
+        if (a.shared.f && a.shared.m > 512U) return false;
         const bool decoupled = (a.saveMode == kSaveMxFp8 && !a.dispatchBf16);
         if (!decoupled && a.tokens <= 256U) return false;
         for (uint32_t e = 0; e < a.experts; ++e) {
@@ -1333,7 +1333,7 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
         (uint64_t(maxExpRowsCw - 4096U) * 4096ULL > uint64_t(maxExpRowsCw) * uint64_t(a.ffn));
     const bool rankNotOverloadedCw = (Total() <= a.tokens * a.topk);
     const bool sharedPersistentCw =
-        a.shared.w1 && a.shared.mxDy.data && !a.shared.recompute && a.saveMode == kSaveMxFp8;
+        a.shared.f && a.shared.mxDy.data && !a.shared.recompute && a.saveMode == kSaveMxFp8;
     const bool deferredSharedWgrad =
         sharedPersistentCw &&
         ((a.tokens <= 512U || a.world <= 2U) || (replayBoundCw && rankNotOverloadedCw));
@@ -1341,7 +1341,7 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
         sharedPersistentCw && !deferredSharedWgrad && rankNotOverloadedCw;
     const bool chainShortKBf16 = [&]() __aicore__ -> bool {
         if (a.fp32WeightGrad || a.transposeWeightGrad || a.tokens > 512U) return false;
-        if (a.shared.w1 && a.shared.m > 512U) return false;
+        if (a.shared.f && a.shared.m > 512U) return false;
         for (uint32_t e = 0; e < a.experts; ++e) {
             if (Rows(e) > 512U) return false;
         }
