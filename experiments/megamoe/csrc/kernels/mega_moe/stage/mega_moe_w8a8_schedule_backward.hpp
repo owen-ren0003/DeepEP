@@ -1598,7 +1598,7 @@ __aicore__ inline void FusedTrain::ComputeSharedDhp()
         return;
     }
 
-    KernelGemm gemm(*cubeResource_, UseSharedL2());
+    KernelGemm gemm(*cubeResource_);
     const auto params = MakeParams(Addr(s.mxDy.data), Addr(s.mxW2T.data), Addr(s.mxDy.scale),
                                    Addr(s.mxW2T.scale), Addr(s.dh), s.m, s.f, s.h);
     const uint32_t cols = (s.f + 255) / 256;
@@ -1915,14 +1915,14 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             ComputeSharedDhp();
             if (a.shared.mxDy.data) {
                 // The local dHp GEMM has released its hard events before these gradients use them.
-                KernelGemm sharedGemm(*cubeResource_, UseSharedL2());
+                KernelGemm sharedGemm(*cubeResource_);
                 ComputeStreamedSharedGradients(&sharedGemm);
             } else {
                 ComputeStreamedSharedGradients(nullptr);
             }
             PublishAtomicFlag(SHARED_CUBE, 0, 0);
         }
-        KernelGemm persistentGemm(*cubeResource_, UseSharedL2());
+        KernelGemm persistentGemm(*cubeResource_);
         cubeGemm = &persistentGemm;
         if (sharedUsesPersistentGemm) {
             {

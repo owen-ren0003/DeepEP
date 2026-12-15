@@ -32,12 +32,12 @@ static torch::Tensor AllocateW8ForwardStaging(const MegaMoeTilingData& t, const 
     if (t.udmaStages & MegaMoeTransport::ForwardDispatch) {
         const int64_t wire = AlignUp(int64_t{2} * t.h, int64_t{512}) + AlignUp(int64_t{4} * t.topK, int64_t{512}) + 512;
         // L84 + L96: Double Forward Dispatch UDMA GET staging (Q_get: 12 -> 24) on multi-node EP>=16
-        // AND small-H EP=8 (H<=5120, e.g. P2 Small H=3584, 200B H=5120) so small-row GETs saturate BDP,
-        // while keeping EP=8 H>5120 (1T B7) and EP<8 100% unchanged; also honor tuned dispatch window.
+        // AND small-H EP=8 (H<=5120, e.g. P2 Small H=3584, 200B H=5120) for large batches (bs>512)
+        // so small-row GETs saturate BDP, while keeping EP=8 H>5120 (1T B7), bs<=512, and EP<8 unchanged.
         // Disable widened staging under DEEPEP_MEGAMOE_CONCURRENT_COMM=1.
         const bool paceComm = MegaMoeTransport::UseConcurrentCommPacing(t.runtimeFlags);
         const int64_t stagingScale =
-            (!paceComm && (t.epWorldSize >= 16U || (t.epWorldSize >= 8U && t.h <= 5120U))) ? 2 : 1;
+            (!paceComm && t.bs > 512U && (t.epWorldSize >= 16U || (t.epWorldSize >= 8U && t.h <= 5120U))) ? 2 : 1;
         dispatchScratch = int64_t{t.aicNum} * t.dispatchBufferConfig.bufferCount * stagingScale * wire;
         if (MegaMoeTransport::UseTunedDispatchWindow(t)) {
             const int64_t recordBytes = t.bf16Dispatch

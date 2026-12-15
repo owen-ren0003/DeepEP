@@ -163,10 +163,6 @@ private:
         return ShiftsBackwardFromQp0() ? (8U + base) : base;
     }
 #endif
-    __aicore__ inline bool UseSharedL2() const
-    {
-        return MegaMoeTransport::UseSharedL2Guard(a.udmaStages) || (GetBlockNum() < 32U);
-    }
     __aicore__ inline bool OwnsDxCombine() const
     {
         // The replay/gradient producer can send completed rows between its tiles.

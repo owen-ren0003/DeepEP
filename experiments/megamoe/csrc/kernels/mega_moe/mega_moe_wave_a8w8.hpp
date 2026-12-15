@@ -882,9 +882,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         uint32_t dispatchRows = 16;
 #ifdef DEEPEP_MEGAMOE_UDMA
         // A 16-row turn would prevent a steady segment from filling the transport window.
+        // Keep EP=2 at 16-row turns so single-peer URMA Combine is never starved by Dispatch.
         if (MegaMoeTransport::UseTunedDispatchWindow(*params_.tilingData)) {
             dispatchRows = MegaMoeTransport::TunedDispatchWindowRows(*params_.tilingData);
-        } else if (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) {
+        } else if ((params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
+                   commonConfig_.worldSize > 2U) {
             dispatchRows = 64U;
         }
 #endif
@@ -1417,7 +1419,6 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             gmmExecutionConfig_.groupedMatmulMode != GROUPED_MATMUL_MODE_A8W8_NZ &&
             gmmExecutionConfig_.groupedMatmulMode != GROUPED_MATMUL_MODE_A4W4_NZ) {
             persistentMmadHolder = new (persistentMmadStorage) PersistentMmadHolder;
-            persistentMmadHolder->blockMmad.SetSharedL2(sharedL2_);
         }
     }
     void* persistentMmadPtr = static_cast<PersistentMmadContext*>(persistentMmadHolder);
@@ -1670,7 +1671,7 @@ MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessSharedDownFallback()
         MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIC_SHARED_DOWN);
         const auto& s = *shared_;
         if (s.mxW2.data) {
-            MegaMoeTrainW8A8::KernelGemm gemm(*sharedResource_, sharedL2_);
+            MegaMoeTrainW8A8::KernelGemm gemm(*sharedResource_);
             const auto down = MegaMoeTrainW8A8::MakeParams(
                 reinterpret_cast<GM_ADDR>(s.mxActivation.data), reinterpret_cast<GM_ADDR>(s.mxW2.data),
                 reinterpret_cast<GM_ADDR>(s.mxActivation.scale), reinterpret_cast<GM_ADDR>(s.mxW2.scale),

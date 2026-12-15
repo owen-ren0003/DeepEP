@@ -97,23 +97,16 @@ class FullKGemm {
 #else
     Mmad mm;
 #endif
-    bool sharedL2_ = false;
-    __aicore__ inline AscendC::CacheMode InputCacheMode(bool wantCache) const
-    {
-        return (!sharedL2_ && wantCache) ? AscendC::CacheMode::CACHE_MODE_NORMAL
-                                         : AscendC::CacheMode::CACHE_MODE_DISABLE;
-    }
 
 public:
-    __aicore__ inline explicit FullKGemm(Catlass::Arch::Resource<Arch>& resource, bool sharedL2 = false)
+    __aicore__ inline explicit FullKGemm(Catlass::Arch::Resource<Arch>& resource)
 #if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE
-        : mm(scratch_), sharedL2_(sharedL2)
+        : mm(scratch_)
 #else
-        : mm(resource), sharedL2_(sharedL2)
+        : mm(resource)
 #endif
     {
     }
-    __aicore__ inline void SetSharedL2(bool sharedL2) { sharedL2_ = sharedL2; }
     __aicore__ inline void PrefetchNext(const Gemm::Params& p, uint32_t nextJob,
                                         uint32_t explicitM = 0xffffffffU, uint32_t explicitN = 0,
                                         bool weightOrder = false, bool cacheScaleB = false,
@@ -131,9 +124,12 @@ public:
         AscendC::GlobalTensor<Scale> sb;
         gb.SetGlobalBuffer((__gm__ Data*)p.ptrB);
         sb.SetGlobalBuffer((__gm__ Scale*)p.ptrMxScaleB);
-        gb.SetL2CacheHint(InputCacheMode(
-            p.problemShape.m() > 256 || (cacheScaleB && p.problemShape.m() <= 128U && p.problemShape.n() <= 4096U)));
-        sb.SetL2CacheHint(InputCacheMode(cacheScaleB || p.problemShape.m() > 256));
+        gb.SetL2CacheHint((p.problemShape.m() > 256 ||
+                           (cacheScaleB && p.problemShape.m() <= 128U && p.problemShape.n() <= 4096U))
+                              ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                              : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sb.SetL2CacheHint((cacheScaleB || p.problemShape.m() > 256) ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                                    : AscendC::CacheMode::CACHE_MODE_DISABLE);
         auto b = tla::MakeTensor(gb, p.layoutB, Catlass::Arch::PositionGM{});
         auto bs = tla::MakeTensor(sb, p.layoutMxScaleB, Catlass::Arch::PositionGM{});
         auto bv = tla::GetTile(b, tla::MakeCoord(0U, coord.n() * 256), tla::MakeShape(shape.k(), shape.n()));
@@ -143,8 +139,10 @@ public:
             AscendC::GlobalTensor<Scale> sa;
             ga.SetGlobalBuffer((__gm__ Data*)p.ptrA);
             sa.SetGlobalBuffer((__gm__ Scale*)p.ptrMxScaleA);
-            ga.SetL2CacheHint(InputCacheMode(p.problemShape.n() > 256));
-            sa.SetL2CacheHint(InputCacheMode(p.problemShape.n() > 256));
+            ga.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                       : AscendC::CacheMode::CACHE_MODE_DISABLE);
+            sa.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                       : AscendC::CacheMode::CACHE_MODE_DISABLE);
             auto a = tla::MakeTensor(ga, p.layoutA, Catlass::Arch::PositionGM{});
             auto as = tla::MakeTensor(sa, p.layoutMxScaleA, Catlass::Arch::PositionGM{});
             auto av = tla::GetTile(a, tla::MakeCoord(coord.m() * 256, 0U), tla::MakeShape(shape.m(), shape.k()));
@@ -173,13 +171,17 @@ public:
         sa.SetGlobalBuffer((__gm__ Scale*)(transposeWeightGrad ? p.ptrMxScaleB : p.ptrMxScaleA));
         sb.SetGlobalBuffer((__gm__ Scale*)(transposeWeightGrad ? p.ptrMxScaleA : p.ptrMxScaleB));
         gc.SetGlobalBuffer((__gm__ Result*)p.ptrC);
-        // Cache inputs/scales in L2 whenever reused across multiple tiles (>256 along orthogonal dim),
-        // unless sharedL2_ is active (spatial core sharing or DEEPEP_MEGAMOE_SHARED_L2=1).
-        ga.SetL2CacheHint(InputCacheMode(p.problemShape.n() > 256));
-        gb.SetL2CacheHint(InputCacheMode(
-            p.problemShape.m() > 256 || (cacheScaleB && p.problemShape.m() <= 128U && p.problemShape.n() <= 4096U)));
-        sa.SetL2CacheHint(InputCacheMode(p.problemShape.n() > 256));
-        sb.SetL2CacheHint(InputCacheMode(cacheScaleB || p.problemShape.m() > 256));
+        // Cache inputs/scales in L2 whenever reused across multiple tiles (>256 along orthogonal dim).
+        ga.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        gb.SetL2CacheHint((p.problemShape.m() > 256 ||
+                           (cacheScaleB && p.problemShape.m() <= 128U && p.problemShape.n() <= 4096U))
+                              ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                              : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sa.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sb.SetL2CacheHint((cacheScaleB || p.problemShape.m() > 256) ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                                    : AscendC::CacheMode::CACHE_MODE_DISABLE);
         const uint32_t m = p.problemShape.m(), n = p.problemShape.n(), k = p.problemShape.k();
         const uint32_t sk = (k + 63U) / 64U * 2U;
         auto a = tla::MakeTensor(ga, transposeWeightGrad ? tla::MakeLayout<Data, Row>(n, k) : p.layoutA,
@@ -274,10 +276,13 @@ public:
         gc.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         const bool cacheA = p.problemShape.n() > 256;
         const bool cacheB = p.problemShape.m() > 256;
-        ga.SetL2CacheHint(InputCacheMode(cacheA));
-        gb.SetL2CacheHint(InputCacheMode(cacheB));
-        sa.SetL2CacheHint(InputCacheMode(cacheA));
-        sb.SetL2CacheHint(InputCacheMode(true));
+        ga.SetL2CacheHint(cacheA ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                 : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        gb.SetL2CacheHint(cacheB ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                 : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sa.SetL2CacheHint(cacheA ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                 : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sb.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
         auto a = tla::MakeTensor(ga, p.layoutA, Catlass::Arch::PositionGM{});
         auto b = tla::MakeTensor(gb, p.layoutB, Catlass::Arch::PositionGM{});
         auto as = tla::MakeTensor(sa, p.layoutMxScaleA, Catlass::Arch::PositionGM{});
@@ -376,10 +381,14 @@ public:
         sa.SetGlobalBuffer((__gm__ Scale*)(transposeWeightGrad ? p.ptrMxScaleB : p.ptrMxScaleA));
         sb.SetGlobalBuffer((__gm__ Scale*)(transposeWeightGrad ? p.ptrMxScaleA : p.ptrMxScaleB));
         gc.SetGlobalBuffer((__gm__ Result*)p.ptrC);
-        ga.SetL2CacheHint(InputCacheMode(p.problemShape.n() > 256));
-        gb.SetL2CacheHint(InputCacheMode(p.problemShape.m() > 256));
-        sa.SetL2CacheHint(InputCacheMode(p.problemShape.n() > 256));
-        sb.SetL2CacheHint(InputCacheMode(p.problemShape.m() > 256));
+        ga.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        gb.SetL2CacheHint(p.problemShape.m() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sa.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sb.SetL2CacheHint(p.problemShape.m() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
         const uint32_t m = p.problemShape.m(), n = p.problemShape.n(), k = p.problemShape.k();
         const uint32_t sk = (k + 63U) / 64U * 2U;
         auto a = tla::MakeTensor(ga, transposeWeightGrad ? tla::MakeLayout<Data, Row>(n, k) : p.layoutA,
@@ -480,10 +489,14 @@ public:
         sa.SetGlobalBuffer((__gm__ Scale*)(transposeWeightGrad ? p.ptrMxScaleB : p.ptrMxScaleA));
         sb.SetGlobalBuffer((__gm__ Scale*)(transposeWeightGrad ? p.ptrMxScaleA : p.ptrMxScaleB));
         gc.SetGlobalBuffer((__gm__ Result*)p.ptrC);
-        ga.SetL2CacheHint(InputCacheMode(p.problemShape.n() > 256));
-        gb.SetL2CacheHint(InputCacheMode(p.problemShape.m() > 256));
-        sa.SetL2CacheHint(InputCacheMode(p.problemShape.n() > 256));
-        sb.SetL2CacheHint(InputCacheMode(p.problemShape.m() > 256));
+        ga.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        gb.SetL2CacheHint(p.problemShape.m() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sa.SetL2CacheHint(p.problemShape.n() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
+        sb.SetL2CacheHint(p.problemShape.m() > 256 ? AscendC::CacheMode::CACHE_MODE_NORMAL
+                                                   : AscendC::CacheMode::CACHE_MODE_DISABLE);
         const uint32_t m = p.problemShape.m(), n = p.problemShape.n(), k = p.problemShape.k();
         const uint32_t sk = (k + 63U) / 64U * 2U;
         auto a = tla::MakeTensor(ga, transposeWeightGrad ? tla::MakeLayout<Data, Row>(n, k) : p.layoutA,
@@ -590,8 +603,7 @@ public:
     }
 };
 struct VectorNoGemm {
-    __aicore__ inline explicit VectorNoGemm(Catlass::Arch::Resource<Arch>&, bool = false) {}
-    __aicore__ inline void SetSharedL2(bool) {}
+    __aicore__ inline explicit VectorNoGemm(Catlass::Arch::Resource<Arch>&) {}
     __aicore__ inline void PrefetchNext(const Gemm::Params&, uint32_t, uint32_t = 0xffffffffU, uint32_t = 0,
                                         bool = false, bool = false, bool = false) {}
     template <bool TransposeWeightGrad = false, class Result = Output>
