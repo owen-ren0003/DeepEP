@@ -64,6 +64,7 @@ class CatlassMxMatmul {
     Block block_;
     uint32_t k_ = 0;
     uint32_t n_ = 0;
+    bool sharedL2_ = false;
 
     template <class Element, class Tensor, class Layout>
     __aicore__ inline auto GlobalView(const Tensor& src, const Layout& layout)
@@ -71,7 +72,8 @@ class CatlassMxMatmul {
         AscendC::GlobalTensor<Element> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(src.Data().Get()));
         const bool bypass =
-            src.Engine().GetCacheMode() == static_cast<uint8_t>(AscendC::Te::CacheMode::CACHE_MODE_DISABLE);
+            sharedL2_ ||
+            (src.Engine().GetCacheMode() == static_cast<uint8_t>(AscendC::Te::CacheMode::CACHE_MODE_DISABLE));
         gm.SetL2CacheHint(bypass ? AscendC::CacheMode::CACHE_MODE_DISABLE : AscendC::CacheMode::CACHE_MODE_NORMAL);
         return tla::MakeTensor(gm, layout, Catlass::Arch::PositionGM{});
     }
@@ -81,7 +83,8 @@ class CatlassMxMatmul {
     {
         AscendC::GlobalTensor<Element> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(ptr));
-        gm.SetL2CacheHint(bypass ? AscendC::CacheMode::CACHE_MODE_DISABLE : AscendC::CacheMode::CACHE_MODE_NORMAL);
+        gm.SetL2CacheHint((sharedL2_ || bypass) ? AscendC::CacheMode::CACHE_MODE_DISABLE
+                                                : AscendC::CacheMode::CACHE_MODE_NORMAL);
         return tla::MakeTensor(gm, layout, Catlass::Arch::PositionGM{});
     }
 
@@ -95,6 +98,7 @@ public:
     };
 
     __aicore__ inline CatlassMxMatmul() : block_(resource_) {}
+    __aicore__ inline void SetSharedL2(bool sharedL2) { sharedL2_ = sharedL2; }
     __aicore__ inline ~CatlassMxMatmul()
     {
         AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);

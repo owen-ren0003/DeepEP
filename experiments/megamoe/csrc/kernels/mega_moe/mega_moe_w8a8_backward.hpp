@@ -152,11 +152,21 @@ private:
         return GetBlockNum() * 2;
     }
 #ifdef DEEPEP_MEGAMOE_UDMA
+    __aicore__ inline bool ShiftsBackwardFromQp0() const
+    {
+        return (a.ranksPerNode == 0U || a.world <= a.ranksPerNode) && !a.dispatchQpPlan;
+    }
     __aicore__ inline uint32_t BackwardUdmaQueue() const
     {
-        return 8U + MegaMoeImpl::TrainingUdmaQueueForOwner(VCore() / 2, a.rank, a.world, a.ranksPerNode, GetBlockNum());
+        const uint32_t base =
+            MegaMoeImpl::TrainingUdmaQueueForOwner(VCore() / 2, a.rank, a.world, a.ranksPerNode, GetBlockNum());
+        return ShiftsBackwardFromQp0() ? (8U + base) : base;
     }
 #endif
+    __aicore__ inline bool UseSharedL2() const
+    {
+        return MegaMoeTransport::UseSharedL2Guard(a.udmaStages) || (GetBlockNum() < 32U);
+    }
     __aicore__ inline bool OwnsDxCombine() const
     {
         // The replay/gradient producer can send completed rows between its tiles.

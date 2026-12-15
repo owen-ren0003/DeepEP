@@ -90,9 +90,12 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                 // requires Q_put=32 for all H; intra-node EP=8 HCCS needs Q_put=32 when S_wqe<=10 KB
                 // (H<=5120, e.g. P2 Small H=3584, 200B H=5120) while H>5120 already saturates ~112 KB
                 // intra-node BDP at Q_put=8 (keeping EP=8 1T B7 100% untouched).
+                // Under DEEPEP_MEGAMOE_CONCURRENT_COMM=1, cap qPutCap strictly to 8U.
+                const bool paceComm = MegaMoeTransport::UseConcurrentCommPacing(a.udmaStages);
                 const uint32_t qPutCap =
-                    (a.world >= 16U || (a.world >= 8U && a.hidden <= 5120U) ||
-                     (a.hidden <= 4096U && MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages)))
+                    (!paceComm &&
+                     (a.world >= 16U || (a.world >= 8U && a.hidden <= 5120U) ||
+                      (a.hidden <= 4096U && MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages))))
                         ? 32U
                         : 8U;
                 if (pendingDxWqeCount_ && (pendingDxWqeCount_ + span > qPutCap || target >= 128U || pendingDxPeer_ >= 128)) {

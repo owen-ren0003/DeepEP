@@ -213,5 +213,7 @@ struct MegaMoeTilingData {
     uint32_t numMaxTokensPerRank;
     // 物理每机 EP rank 数，rank 按机器连续编号；0 表示未知，仅关闭刀片交错；peer均衡及wave轮换仍有效。
     uint32_t dispatchRanksPerNode;
+    // Opt-in runtime contention guards (MegaMoeTransport::kContentionPaceComm / kContentionSharedL2).
+    uint32_t runtimeFlags{0};
 };
 #endif

@@ -112,3 +112,66 @@ int main(int, char** argv) {
             else:
                 expected = "legacy" if policy == "0" else "on"
             subprocess.run([str(output), expected], env=env, check=True, timeout=10)
+
+
+def test_runtime_contention_flags(tmp_path):
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    if compiler is None:
+        pytest.skip("C++17 compiler is required")
+    check = tmp_path / "c10/util/Exception.h"
+    check.parent.mkdir(parents=True)
+    check.write_text(
+        "#include <stdexcept>\n"
+        "#define TORCH_CHECK(ok, msg) do { if (!(ok)) throw std::runtime_error(msg); } while (false)\n"
+    )
+    source = tmp_path / "contention.cpp"
+    source.write_text(
+        r'''
+#include "w8a8_udma_policy.hpp"
+#include <cassert>
+
+int main(int, char** argv) {
+    using namespace MegaMoeTransport;
+    const std::string_view expected = argv[1];
+    uint32_t flags = 0U;
+    try {
+        flags = deepep::megamoe::W8A8RuntimeContentionFlags();
+    } catch (const std::runtime_error&) {
+        return expected == "error" ? 0 : 1;
+    }
+    assert(expected != "error");
+    const bool wantComm = (expected == "comm" || expected == "both");
+    const bool wantL2 = (expected == "l2" || expected == "both");
+    assert(UseConcurrentCommPacing(flags) == wantComm);
+    assert(UseSharedL2Guard(flags) == wantL2);
+    assert((flags & 0xffU) == 0U);
+    return 0;
+}
+'''
+    )
+    csrc = Path(__file__).resolve().parents[2] / "csrc"
+    output = tmp_path / ("contention.exe" if os.name == "nt" else "contention")
+    subprocess.run(
+        [compiler, "-std=c++17", f"-I{tmp_path}", f"-I{csrc}", str(source), "-o", str(output)],
+        check=True,
+        timeout=90,
+    )
+    for comm in (None, "0", "1", "bad"):
+        for l2 in (None, "0", "1", "bad"):
+            env = os.environ.copy()
+            for key, value in (("DEEPEP_MEGAMOE_CONCURRENT_COMM", comm), ("DEEPEP_MEGAMOE_SHARED_L2", l2)):
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
+            if "bad" in (comm, l2):
+                expected = "error"
+            elif comm == "1" and l2 == "1":
+                expected = "both"
+            elif comm == "1":
+                expected = "comm"
+            elif l2 == "1":
+                expected = "l2"
+            else:
+                expected = "none"
+            subprocess.run([str(output), expected], env=env, check=True, timeout=10)

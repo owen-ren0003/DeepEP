@@ -38,7 +38,8 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
 #endif
     // DispatchTiles assigns a single source per band when every peer has a dedicated lane.
     // Match the X prefetch limit. Keep the original segmentation on mixed-peer teams.
-    const bool wideDy = paceGets && MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages) &&
+    const bool paceComm = MegaMoeTransport::UseConcurrentCommPacing(a.udmaStages);
+    const bool wideDy = !paceComm && paceGets && MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages) &&
                         !a.dispatchBf16 && a.saveMode == kSaveMxFp8 && !a.dispatchQpPlan && a.world <= GetBlockNum();
     const uint32_t mapBatch = (wideDy ? 1024U : 768U) / a.mapStride;
     for (uint32_t mapBegin = 0; mapBegin < rows; mapBegin += mapBatch) {
@@ -53,7 +54,10 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
             // land in their final planes before the existing dHp ready signal.
             // L95: Widen Backward Dispatch UDMA GET window from 32 -> 64 on multi-node (EP>=16)
             // or tuned UDMA, and honor upstream wideDy=128 when dedicated peer lanes are active.
-            const uint32_t window = wideDy ? 128U : (paceGets ? ((a.world >= 16U || tuneWindow) ? 64U : 32U) : count);
+            // Under DEEPEP_MEGAMOE_CONCURRENT_COMM=1, cap window strictly to 32U.
+            const uint32_t window = paceComm
+                                        ? (paceGets ? 32U : count)
+                                        : (wideDy ? 128U : (paceGets ? ((a.world >= 16U || tuneWindow) ? 64U : 32U) : count));
             for (uint32_t done = 0; done < count; done += window) {
                 const uint32_t n = count - done < window ? count - done : window;
                 const uint64_t offset = uint64_t(first + mapBegin + done) * a.hidden;

@@ -22,8 +22,28 @@ constexpr uint32_t kW8A8Default = kTrainingDefault;
 constexpr uint32_t kW8A8UdmaTuning = 1U << 5;
 constexpr uint32_t kW8A8PhasedDispatch = 1U << 6;
 constexpr uint32_t kW8A8UdmaSchedule = 1U << 7;
+// Opt-in runtime contention guards (carried in MegaMoeTilingData::runtimeFlags and TrainParams::udmaStages).
+constexpr uint32_t kContentionPaceComm = 1U << 8;
+constexpr uint32_t kContentionSharedL2 = 1U << 9;
 constexpr uint32_t kLegacyDispatchWindowRows = 24U;
 constexpr uint32_t kMaxDispatchRows = 128U;
+inline __attribute__((always_inline))
+#if defined(__NPU_DEVICE__)
+__aicore__
+#endif
+bool UseConcurrentCommPacing(uint32_t flags)
+{
+    return (flags & kContentionPaceComm) != 0U;
+}
+
+inline __attribute__((always_inline))
+#if defined(__NPU_DEVICE__)
+__aicore__
+#endif
+bool UseSharedL2Guard(uint32_t flags)
+{
+    return (flags & kContentionSharedL2) != 0U;
+}
 inline __attribute__((always_inline))
 #if defined(__NPU_DEVICE__)
 __aicore__

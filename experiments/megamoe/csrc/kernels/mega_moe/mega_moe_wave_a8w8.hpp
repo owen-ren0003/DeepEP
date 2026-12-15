@@ -259,6 +259,7 @@ private:
     uint32_t blockAivNum_ = GetBlockNum() * 2;
     uint32_t blockIdx_ = GetBlockIdx() / GetTaskRation();
     bool sharedDownDone_ = false;
+    bool sharedL2_ = false;
     uint32_t aivCoreIdx_ = GetBlockIdx();
     uint16_t gmm2PingPongIdx_ = 0;
     // 共享专家相关成员
@@ -357,6 +358,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Init(
     gmm2TilesPerMGroup_ = Ops::Base::CeilDiv(k_, static_cast<uint32_t>(L1_TILE_N));
     mGroupsPerWave_ = tilingData->mGroupsPerWave == 0U ? 1U : tilingData->mGroupsPerWave;
     effectiveSlots_ = tilingData->scratchWaveSlots;
+    sharedL2_ = MegaMoeTransport::UseSharedL2Guard(tilingData->runtimeFlags) || (blockNum_ < 32U);
     // L63: For small-batch flat-scratch training (slots == 0, bs <= 256) on EP > 2, pair with L61 unpaired
     // lockstep GMM1 in 4-expert waves (mGroups=4): 2 waves on EP=8 with exact modulo-32 balance
     // (80 GMM1 + 112 GMM2 tiles/wave), zero Dispatch pause, and 1 GMM1->GMM2 switch.
@@ -369,11 +371,12 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Init(
     // training waves (e.g. Pro legacy m3 with 1-M-group stub waves) to m4 (24-26 MiB active
     // scratch << 128 MiB L2), keeping W1+W2 100% L2-resident across all 4 waves per expert
     // while enabling L61a Paired-Column Lockstep Unpaired GMM1 across B7, Flash, Pro, and EP=2/4.
+    // Guarded off under sharedL2_ (spatial core sharing or DEEPEP_MEGAMOE_SHARED_L2=1).
     if constexpr (TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT) {
 #ifndef DEEPEP_MEGAMOE_L60_MGROUPS
 #define DEEPEP_MEGAMOE_L60_MGROUPS 4U
 #endif
-        if (sharedExpertNum_ == 0U && moeExpertPerRank_ <= 16U && tilingData->bs >= 2048U) {
+        if (!sharedL2_ && sharedExpertNum_ == 0U && moeExpertPerRank_ <= 16U && tilingData->bs >= 2048U) {
             if (effectiveSlots_ == 8U && mGroupsPerWave_ == 4U && DEEPEP_MEGAMOE_L60_MGROUPS == 8U) {
                 effectiveSlots_ = 4U;
                 mGroupsPerWave_ = 8U;
@@ -1414,6 +1417,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             gmmExecutionConfig_.groupedMatmulMode != GROUPED_MATMUL_MODE_A8W8_NZ &&
             gmmExecutionConfig_.groupedMatmulMode != GROUPED_MATMUL_MODE_A4W4_NZ) {
             persistentMmadHolder = new (persistentMmadStorage) PersistentMmadHolder;
+            persistentMmadHolder->blockMmad.SetSharedL2(sharedL2_);
         }
     }
     void* persistentMmadPtr = static_cast<PersistentMmadContext*>(persistentMmadHolder);
@@ -1666,7 +1670,7 @@ MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessSharedDownFallback()
         MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIC_SHARED_DOWN);
         const auto& s = *shared_;
         if (s.mxW2.data) {
-            MegaMoeTrainW8A8::KernelGemm gemm(*sharedResource_);
+            MegaMoeTrainW8A8::KernelGemm gemm(*sharedResource_, sharedL2_);
             const auto down = MegaMoeTrainW8A8::MakeParams(
                 reinterpret_cast<GM_ADDR>(s.mxActivation.data), reinterpret_cast<GM_ADDR>(s.mxW2.data),
                 reinterpret_cast<GM_ADDR>(s.mxActivation.scale), reinterpret_cast<GM_ADDR>(s.mxW2.scale),

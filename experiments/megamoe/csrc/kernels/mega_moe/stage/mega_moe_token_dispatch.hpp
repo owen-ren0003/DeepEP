@@ -116,11 +116,13 @@ __aicore__ inline TokenDispatchConfig CreateTokenDispatchConfig(const Params& pa
             // A second quantized packet fits only if both packets stay inside that allocation.
             // L84 + L96: Double receiveRows on EP>=16 and small-H EP=8 (H<=5120) to match host staging,
             // while honoring TunedDispatchWindowRows when UseTunedDispatchWindow is enabled.
+            // Disable widened staging under DEEPEP_MEGAMOE_CONCURRENT_COMM=1.
             .receiveRows = [&]() __aicore__ -> uint32_t {
+                const bool paceComm = MegaMoeTransport::UseConcurrentCommPacing(params.tilingData->runtimeFlags);
                 const uint32_t scaledRows =
                     params.tilingData->dispatchBufferConfig.bufferCount *
-                    ((params.tilingData->epWorldSize >= 16U ||
-                      (params.tilingData->epWorldSize >= 8U && params.tilingData->h <= 5120U))
+                    ((!paceComm && (params.tilingData->epWorldSize >= 16U ||
+                                    (params.tilingData->epWorldSize >= 8U && params.tilingData->h <= 5120U)))
                          ? 2U
                          : 1U) *
                     (wire <= params.tilingData->h + 512U ? 2U : 1U);
@@ -160,9 +162,11 @@ __aicore__ inline void PrefetchDispatchRows(const TokenDispatchConfig& context, 
     SyncFuncStatic<HardEvent::MTE2_S, MAX_DISPATCH_BUFFER_COUNT>();
     // L96: Coalesce consecutive rows with contiguous source tokens into one larger UDMA GET WQE
     // (up to 64 KiB / 16 rows), cutting Forward Dispatch WQE count 4-12x while staying byte-identical.
+    // Disable aggressive WQE coalescing under DEEPEP_MEGAMOE_CONCURRENT_COMM=1 to prevent link bursts.
     const uint32_t topK = params.tilingData->topK;
+    const bool paceComm = MegaMoeTransport::UseConcurrentCommPacing(params.tilingData->runtimeFlags);
     const uint32_t maxRunByBytes = (context.wireBytes >= 65536U) ? 1U : (65536U / context.wireBytes);
-    const uint32_t maxRun = maxRunByBytes < 16U ? maxRunByBytes : 16U;
+    const uint32_t maxRun = paceComm ? 1U : (maxRunByBytes < 16U ? maxRunByBytes : 16U);
     aclshmemx_submit_state_t state{};
     uint32_t queued = 0;
     for (uint32_t i = 0; i < count;) {

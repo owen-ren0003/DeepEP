@@ -34,7 +34,10 @@ static torch::Tensor AllocateW8ForwardStaging(const MegaMoeTilingData& t, const 
         // L84 + L96: Double Forward Dispatch UDMA GET staging (Q_get: 12 -> 24) on multi-node EP>=16
         // AND small-H EP=8 (H<=5120, e.g. P2 Small H=3584, 200B H=5120) so small-row GETs saturate BDP,
         // while keeping EP=8 H>5120 (1T B7) and EP<8 100% unchanged; also honor tuned dispatch window.
-        const int64_t stagingScale = (t.epWorldSize >= 16U || (t.epWorldSize >= 8U && t.h <= 5120U)) ? 2 : 1;
+        // Disable widened staging under DEEPEP_MEGAMOE_CONCURRENT_COMM=1.
+        const bool paceComm = MegaMoeTransport::UseConcurrentCommPacing(t.runtimeFlags);
+        const int64_t stagingScale =
+            (!paceComm && (t.epWorldSize >= 16U || (t.epWorldSize >= 8U && t.h <= 5120U))) ? 2 : 1;
         dispatchScratch = int64_t{t.aicNum} * t.dispatchBufferConfig.bufferCount * stagingScale * wire;
         if (MegaMoeTransport::UseTunedDispatchWindow(t)) {
             const int64_t recordBytes = t.bf16Dispatch
@@ -357,6 +360,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         torch::Tensor{}};
     auto tiling = tiling_;
     tiling.udmaStages = W8A8TrainingTransport(udma_stages);
+    tiling.runtimeFlags = W8A8RuntimeContentionFlags();
     tiling.bf16RouteWeight = !fp32_topk;
     tiling.saveClipMasks = limit > 0;
     tiling.clampLimit = limit > 0 ? static_cast<float>(limit) : std::numeric_limits<float>::max();

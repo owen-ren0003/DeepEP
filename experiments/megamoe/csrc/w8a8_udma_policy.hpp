@@ -29,6 +29,24 @@ inline uint32_t W8A8TrainingTransport(uint32_t stages)
     return stages;
 }
 
+inline uint32_t W8A8RuntimeContentionFlags()
+{
+    uint32_t flags = 0U;
+    const char* commEnv = std::getenv("DEEPEP_MEGAMOE_CONCURRENT_COMM");
+    if (commEnv != nullptr) {
+        const std::string_view mode = commEnv;
+        TORCH_CHECK(mode == "0" || mode == "1", "DEEPEP_MEGAMOE_CONCURRENT_COMM must be 0 or 1");
+        if (mode == "1") flags |= MegaMoeTransport::kContentionPaceComm;
+    }
+    const char* l2Env = std::getenv("DEEPEP_MEGAMOE_SHARED_L2");
+    if (l2Env != nullptr) {
+        const std::string_view mode = l2Env;
+        TORCH_CHECK(mode == "0" || mode == "1", "DEEPEP_MEGAMOE_SHARED_L2 must be 0 or 1");
+        if (mode == "1") flags |= MegaMoeTransport::kContentionSharedL2;
+    }
+    return flags;
+}
+
 // A Gate/Up pair is one job. Grow a Wave only within its current GMM1
 // round budget, looking for an exact divisor of the nominal expert load.
 // A dense workspace may join two interior Waves if this saves an AIC round.

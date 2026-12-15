@@ -229,7 +229,8 @@ __aicore__ inline void FusedTrain::DispatchTiles()
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 #ifdef DEEPEP_MEGAMOE_UDMA
     const auto qpPlan = a.dispatchQpPlan;
-    const uint32_t lane = qpPlan ? uint32_t(I32(qpPlan, BackwardUdmaQueue() - 8U)) : worker;
+    const uint32_t physQp = BackwardUdmaQueue();
+    const uint32_t lane = qpPlan ? uint32_t(I32(qpPlan, ShiftsBackwardFromQp0() ? (physQp - 8U) : physQp)) : worker;
 #endif
     uint32_t precedingTiles = 0;
     for (uint32_t ord = 0; ord < a.experts; ++ord) {
@@ -1597,7 +1598,7 @@ __aicore__ inline void FusedTrain::ComputeSharedDhp()
         return;
     }
 
-    KernelGemm gemm(*cubeResource_);
+    KernelGemm gemm(*cubeResource_, UseSharedL2());
     const auto params = MakeParams(Addr(s.mxDy.data), Addr(s.mxW2T.data), Addr(s.mxDy.scale),
                                    Addr(s.mxW2T.scale), Addr(s.dh), s.m, s.f, s.h);
     const uint32_t cols = (s.f + 255) / 256;
@@ -1914,14 +1915,14 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             ComputeSharedDhp();
             if (a.shared.mxDy.data) {
                 // The local dHp GEMM has released its hard events before these gradients use them.
-                KernelGemm sharedGemm(*cubeResource_);
+                KernelGemm sharedGemm(*cubeResource_, UseSharedL2());
                 ComputeStreamedSharedGradients(&sharedGemm);
             } else {
                 ComputeStreamedSharedGradients(nullptr);
             }
             PublishAtomicFlag(SHARED_CUBE, 0, 0);
         }
-        KernelGemm persistentGemm(*cubeResource_);
+        KernelGemm persistentGemm(*cubeResource_, UseSharedL2());
         cubeGemm = &persistentGemm;
         if (sharedUsesPersistentGemm) {
             {
