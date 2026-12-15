@@ -493,7 +493,7 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
                         return CombineImpl::GetCombineDstRowIndex(
                             CombineImpl::LoadCombineTokenRoute(records, i + j), params);
                     };
-                    if (span >= 2U) {
+                    if (span >= 2U && common.worldSize > 2U) {
                         MegaMoeUrma::PutIndexedRows<wait>(
                             dst, gmm2OutGlobal + uint64_t(tokenStart + i) * rowBytes, span, rowBytes,
                             route.dstRankId, qp, wqeScratch, EVENT_ID7, dstRow);

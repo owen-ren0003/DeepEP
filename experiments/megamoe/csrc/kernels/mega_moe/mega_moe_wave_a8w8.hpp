@@ -376,7 +376,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Init(
 #ifndef DEEPEP_MEGAMOE_L60_MGROUPS
 #define DEEPEP_MEGAMOE_L60_MGROUPS 4U
 #endif
-        if (!sharedL2_ && sharedExpertNum_ == 0U && moeExpertPerRank_ <= 16U && tilingData->bs >= 2048U) {
+        if (!sharedL2_ && worldSize_ > 2U && sharedExpertNum_ == 0U && moeExpertPerRank_ <= 16U &&
+            tilingData->bs >= 2048U) {
             if (effectiveSlots_ == 8U && mGroupsPerWave_ == 4U && DEEPEP_MEGAMOE_L60_MGROUPS == 8U) {
                 effectiveSlots_ = 4U;
                 mGroupsPerWave_ = 8U;
@@ -800,7 +801,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         else MegaMoeUrma::DrainForwardPeers<false>(dirtyUrmaPeers, qp);
 #endif
     };
-    const uint32_t maxNonblockingGroups = useAsyncUrma ? 4U : kW8A8CombineGroupsPerTurn;
+    const uint32_t maxNonblockingGroups =
+        (useAsyncUrma && commonConfig_.worldSize > 2U) ? 4U : kW8A8CombineGroupsPerTurn;
     const auto send = [&](bool blocking) __aicore__ {
         if (!haveRange) {
             pending = PlanWave(sent, WaveWidth(sentWaves));

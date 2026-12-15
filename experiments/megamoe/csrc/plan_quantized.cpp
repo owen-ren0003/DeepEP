@@ -338,7 +338,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
             tiling_.moeExpertPerRank ? (tiling_.bs * tiling_.topK) / tiling_.moeExpertPerRank : 0U;
         const uint32_t est_exp_mg = CeilDiv(est_rows_per_exp, MegaMoeImpl::L1_TILE_M_256);
         if (tiling_.sharedExpertNum == 0U && tiling_.bs >= 2048U && tiling_.moeExpertPerRank <= 16U &&
-            est_exp_mg >= 4U && tiling_.mGroupsPerWave < 4U) {
+            tiling_.epWorldSize > 2U && est_exp_mg >= 4U && tiling_.mGroupsPerWave < 4U) {
             tiling_.mGroupsPerWave = 4U;
         }
         const uint32_t wave_rows = tiling_.mGroupsPerWave * MegaMoeImpl::L1_TILE_M_256;
