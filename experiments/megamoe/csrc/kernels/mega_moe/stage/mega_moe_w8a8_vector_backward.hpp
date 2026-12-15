@@ -24,7 +24,7 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     args.baseM = 128;
     args.baseN = 256;
     args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
-    const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
+    const bool aggressivePipe = (uint64_t(Total()) * a.hidden <= 160ULL * 1024ULL * 1024ULL);
     args.savedGateUpMode = a.saveMode;
     args.topkWeightType = a.topkWeightType;
     args.aggressivePipe = aggressivePipe;
@@ -387,7 +387,7 @@ __aicore__ inline void FusedTrain::QuantizeHpUb(LocalTensor<bfloat16_t> hp, uint
     LocalTensor<uint16_t> transposed{TPosition::VECCALC, Layout::transpose, 64 * 128};
     MegaMoeTrainW8A8Vec::TrainMxQuantWithLayout<Layout> hpQuant;
     const uint32_t pad = TokenPitch(e), before = PadBegin(e);
-    const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
+    const bool aggressivePipe = (uint64_t(Total()) * a.hidden <= 160ULL * 1024ULL * 1024ULL);
     if (aggressivePipe) {
         SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
@@ -443,7 +443,7 @@ __aicore__ inline void FusedTrain::TokenQuantUb(LocalTensor<bfloat16_t> source, 
     static_assert(scratch % 32 == 0, "Token transpose must be DMA aligned");
     LocalTensor<uint16_t> transposed{TPosition::VECCALC, scratch, 64 * 128};
     const uint32_t pad = TokenPitch(e), before = PadBegin(e);
-    const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
+    const bool aggressivePipe = (uint64_t(Total()) * a.hidden <= 160ULL * 1024ULL * 1024ULL);
     if (aggressivePipe) {
         SetFlag<HardEvent::MTE3_V>(EVENT_ID4);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID5);
@@ -540,7 +540,7 @@ __aicore__ inline void FusedTrain::TokenQuantRows(uint64_t source, uint64_t q, u
         }
         SetFlag<HardEvent::MTE2_V>(ev);
     };
-    const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
+    const bool aggressivePipe = (uint64_t(Total()) * a.hidden <= 160ULL * 1024ULL * 1024ULL);
     SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
     SetFlag<HardEvent::V_MTE2>(EVENT_ID3);
     if (aggressivePipe) {

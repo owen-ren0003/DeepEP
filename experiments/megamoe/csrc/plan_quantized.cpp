@@ -330,6 +330,17 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
             tiling_.maxOutputSize = std::min(tiling_.maxOutputSize, static_cast<uint32_t>(max_recv_tokens));
         }
         tiling_.topkWeightsPrefetch = 1;
+        // L60 (L2-Resident Expert-Aligned m4 Wave Sizing): keep large-batch W8A8 training waves at
+        // 4 M-groups (24-26 MiB active scratch << 128 MiB L2) across B7, Flash, Pro, and EP=4.
+        // Eliminates Pro's 1-M-group stub waves (16 = 4x4 vs 3+3+3+3+3+1) while keeping W1+W2
+        // 100% L2-resident across all 4 waves of each expert and pairing with L61a Lockstep GMM1.
+        const uint32_t est_rows_per_exp =
+            tiling_.moeExpertPerRank ? (tiling_.bs * tiling_.topK) / tiling_.moeExpertPerRank : 0U;
+        const uint32_t est_exp_mg = CeilDiv(est_rows_per_exp, MegaMoeImpl::L1_TILE_M_256);
+        if (tiling_.sharedExpertNum == 0U && tiling_.bs >= 2048U && tiling_.moeExpertPerRank <= 16U &&
+            est_exp_mg >= 4U && tiling_.mGroupsPerWave < 4U) {
+            tiling_.mGroupsPerWave = 4U;
+        }
         const uint32_t wave_rows = tiling_.mGroupsPerWave * MegaMoeImpl::L1_TILE_M_256;
         tiling_.scratchWaveSlots = shared_experts == 0 && MegaMoeImpl::WaveScratchRows(
                                                               tiling_.maxOutputSize, wave_rows) < tiling_.maxOutputSize

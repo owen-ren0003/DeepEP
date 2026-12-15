@@ -114,10 +114,22 @@ __aicore__ inline TokenDispatchConfig CreateTokenDispatchConfig(const Params& pa
 #ifdef DEEPEP_MEGAMOE_UDMA
             // Host staging includes a BF16 row and two 512-byte metadata/alignment regions.
             // A second quantized packet fits only if both packets stay inside that allocation.
-            .receiveRows = MegaMoeTransport::UseTunedDispatchWindow(*params.tilingData)
-                               ? MegaMoeTransport::TunedDispatchWindowRows(*params.tilingData)
-                               : params.tilingData->dispatchBufferConfig.bufferCount *
-                                     (wire <= params.tilingData->h + 512U ? 2U : 1U),
+            // L84 + L96: Double receiveRows on EP>=16 and small-H EP=8 (H<=5120) to match host staging,
+            // while honoring TunedDispatchWindowRows when UseTunedDispatchWindow is enabled.
+            .receiveRows = [&]() __aicore__ -> uint32_t {
+                const uint32_t scaledRows =
+                    params.tilingData->dispatchBufferConfig.bufferCount *
+                    ((params.tilingData->epWorldSize >= 16U ||
+                      (params.tilingData->epWorldSize >= 8U && params.tilingData->h <= 5120U))
+                         ? 2U
+                         : 1U) *
+                    (wire <= params.tilingData->h + 512U ? 2U : 1U);
+                if (MegaMoeTransport::UseTunedDispatchWindow(*params.tilingData)) {
+                    const uint32_t tunedRows = MegaMoeTransport::TunedDispatchWindowRows(*params.tilingData);
+                    return scaledRows < tunedRows ? tunedRows : scaledRows;
+                }
+                return scaledRows;
+            }(),
 #endif
             .slotBytes = params.tilingData->bf16Dispatch ? params.tilingData->dispatchBufferConfig.copyBufferBytes
                                                          : quantProcessConfig.quantTokenScaleAlignBytes,
@@ -146,21 +158,36 @@ __aicore__ inline void PrefetchDispatchRows(const TokenDispatchConfig& context, 
     const uint32_t slots = context.bufferConfig.bufferCount;
     auto* staging = params.workspaceInfo.dispatchStaging + uint64_t(owner) * context.receiveRows * context.wireBytes;
     SyncFuncStatic<HardEvent::MTE2_S, MAX_DISPATCH_BUFFER_COUNT>();
+    // L96: Coalesce consecutive rows with contiguous source tokens into one larger UDMA GET WQE
+    // (up to 64 KiB / 16 rows), cutting Forward Dispatch WQE count 4-12x while staying byte-identical.
+    const uint32_t topK = params.tilingData->topK;
+    const uint32_t maxRunByBytes = (context.wireBytes >= 65536U) ? 1U : (65536U / context.wireBytes);
+    const uint32_t maxRun = maxRunByBytes < 16U ? maxRunByBytes : 16U;
     aclshmemx_submit_state_t state{};
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t token = scratch.validTopkIndexTensor.GetValue(indexOffset + i) / params.tilingData->topK;
-        auto* src = params.peermemInfo.quantTokenScalePtr + uint64_t(token) * context.wireBytes;
+    uint32_t queued = 0;
+    for (uint32_t i = 0; i < count;) {
+        const uint32_t baseTok = scratch.validTopkIndexTensor.GetValue(indexOffset + i) / topK;
+        uint32_t run = 1;
+        while (i + run < count && run < maxRun &&
+               (scratch.validTopkIndexTensor.GetValue(indexOffset + i + run) / topK) == baseTok + run) {
+            ++run;
+        }
+        auto* src = params.peermemInfo.quantTokenScalePtr + uint64_t(baseTok) * context.wireBytes;
         auto* dst = staging + uint64_t(i) * context.wireBytes;
-        if (!scratch.wqeScratch || count == 1) {
-            aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(dst, src, nullptr, context.wireBytes, peer, qp);
-        } else if (i + 1 == count || (i + 1) % slots == 0) {
-            aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch.wqeScratch, context.wireBytes, peer, qp,
+        const uint32_t bytes = run * context.wireBytes;
+        if (!scratch.wqeScratch || (i == 0 && run == count)) {
+            aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(dst, src, nullptr, bytes, peer, qp);
+        } else if (i + run == count || queued + 1 == slots) {
+            aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch.wqeScratch, bytes, peer, qp,
                                                EVENT_ID7, aclshmemx_submit_t(state));
             state = {};
+            queued = 0;
         } else {
-            aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch.wqeScratch, context.wireBytes, peer, qp,
+            aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch.wqeScratch, bytes, peer, qp,
                                                EVENT_ID7, aclshmemx_defer_t(state));
+            ++queued;
         }
+        i += run;
     }
     aclshmemx_udma_qp_quiet(peer, qp);
 }

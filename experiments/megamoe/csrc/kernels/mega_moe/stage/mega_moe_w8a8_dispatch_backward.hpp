@@ -51,7 +51,9 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
         if (!a.dispatchBf16) {
             // Bound the outstanding GETs on each peer/QP. Data and scale both
             // land in their final planes before the existing dHp ready signal.
-            const uint32_t window = wideDy ? 128U : (paceGets ? (tuneWindow ? 64U : 32U) : count);
+            // L95: Widen Backward Dispatch UDMA GET window from 32 -> 64 on multi-node (EP>=16)
+            // or tuned UDMA, and honor upstream wideDy=128 when dedicated peer lanes are active.
+            const uint32_t window = wideDy ? 128U : (paceGets ? ((a.world >= 16U || tuneWindow) ? 64U : 32U) : count);
             for (uint32_t done = 0; done < count; done += window) {
                 const uint32_t n = count - done < window ? count - done : window;
                 const uint64_t offset = uint64_t(first + mapBegin + done) * a.hidden;
@@ -139,10 +141,24 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
                 LocalTensor<bfloat16_t> other{TPosition::VECIN, slot ? 0U : secondSlot, slotElements};
                 const uint32_t early = nextCount < prefetchRows ? nextCount : prefetchRows;
                 if (prefetch && early) loadRows(other, next, early);
-                GlobalTensor<bfloat16_t> dst;
-                dst.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(raw) + uint64_t(mapBegin + row) * a.hidden);
-                dst.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-                DataCopyPad(dst, input, DataCopyExtParams{1, batch * a.hidden * 2, 0, 0, 0});
+                bool allRemoteUrma = false;
+#ifdef DEEPEP_MEGAMOE_UDMA
+                if (useUrma) {
+                    allRemoteUrma = true;
+                    for (uint32_t r = 0; r < batch; ++r) {
+                        if (uint32_t(maps.GetValue((row + r) * a.mapStride)) == a.rank) {
+                            allRemoteUrma = false;
+                            break;
+                        }
+                    }
+                }
+#endif
+                if (!allRemoteUrma) {
+                    GlobalTensor<bfloat16_t> dst;
+                    dst.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(raw) + uint64_t(mapBegin + row) * a.hidden);
+                    dst.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                    DataCopyPad(dst, input, DataCopyExtParams{1, batch * a.hidden * 2, 0, 0, 0});
+                }
                 quant.QuantizeTile(input, Addr(q), Addr(s), batch * a.hidden / 256, 256, 256,
                                    uint64_t(first + mapBegin + row) * a.hidden, true);
                 if (nextCount) {

@@ -54,6 +54,7 @@ struct GmmRuntimeState {
     uint32_t& startBlockIdx;
     int32_t& vecSetSyncCom;
     uint16_t& pingpongIdx;
+    uint32_t aicLockstepCursor = 0U;
 };
 
 // 标识 MoE 专家序列中的二维 token 位置。
@@ -106,6 +107,59 @@ struct Bf16Params {
     uint32_t peerRowsGroups{0};
 };
 
+struct CrossWaveFixRetire {
+    struct Slot {
+        __gm__ int32_t* addr[4];
+        int32_t val[4];  // > 0: WriteGmByPassDCache(addr, val); <= 0: AtomicAdd(addr, 1)
+        uint32_t count = 0U;
+    };
+    Slot slots[2]{};
+    uint32_t cur = 0U;
+
+    __aicore__ inline void RetireSlot(uint32_t s)
+    {
+        if (slots[s].count == 0U) return;
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(s ? EVENT_ID7 : EVENT_ID6);
+        for (uint32_t i = 0U; i < slots[s].count; ++i) {
+            if (slots[s].val[i] > 0) {
+                AscendC::WriteGmByPassDCache(slots[s].addr[i], slots[s].val[i]);
+            } else {
+                AscendC::AtomicAdd(slots[s].addr[i], int32_t(1));
+            }
+        }
+        slots[s].count = 0U;
+    }
+
+    __aicore__ inline void Push(__gm__ int32_t* addr, int32_t val, uint32_t batchLimit, bool forceFlush)
+    {
+        slots[cur].addr[slots[cur].count] = addr;
+        slots[cur].val[slots[cur].count] = val;
+        ++slots[cur].count;
+        if (slots[cur].count >= batchLimit || forceFlush) {
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(cur ? EVENT_ID7 : EVENT_ID6);
+            cur ^= 1U;
+            RetireSlot(cur);
+        }
+    }
+
+    __aicore__ inline void FlushCurrent()
+    {
+        if (slots[cur].count == 0U) return;
+        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(cur ? EVENT_ID7 : EVENT_ID6);
+        cur ^= 1U;
+        RetireSlot(cur);
+    }
+
+    __aicore__ inline void DrainAll()
+    {
+        RetireSlot(cur ^ 1U);
+        if (slots[cur].count > 0U) {
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(cur ? EVENT_ID7 : EVENT_ID6);
+            RetireSlot(cur);
+        }
+    }
+};
+
 struct GMMAddrInfo {
     __gm__ int32_t* combineRowsReady{nullptr};
     GM_ADDR aGlobal;
@@ -125,6 +179,7 @@ struct GMMAddrInfo {
     __gm__ int32_t* sharedExpertGmm2TileCounter;
     uint32_t gmm1OutRowStride = 0;
     MegaMoeSharedBF16::ActivationCursor* sharedActivation = nullptr;
+    CrossWaveFixRetire* fixRetire = nullptr;
     GM_ADDR savedGateUp = nullptr;
     uint64_t savedPlaneRows = 0;
     float savedClampLimit = 0;

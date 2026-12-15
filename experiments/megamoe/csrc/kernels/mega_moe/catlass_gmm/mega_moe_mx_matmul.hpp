@@ -76,6 +76,15 @@ class CatlassMxMatmul {
         return tla::MakeTensor(gm, layout, Catlass::Arch::PositionGM{});
     }
 
+    template <class Element, class Layout>
+    __aicore__ inline auto GlobalViewRaw(GM_ADDR ptr, bool bypass, const Layout& layout)
+    {
+        AscendC::GlobalTensor<Element> gm;
+        gm.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(ptr));
+        gm.SetL2CacheHint(bypass ? AscendC::CacheMode::CACHE_MODE_DISABLE : AscendC::CacheMode::CACHE_MODE_NORMAL);
+        return tla::MakeTensor(gm, layout, Catlass::Arch::PositionGM{});
+    }
+
 public:
     using BlockShape = AscendC::Shape<int64_t, int64_t, int64_t, int64_t>;
     using ProblemShape = BlockShape;
@@ -99,21 +108,90 @@ public:
         k_ = AscendC::Std::get<2>(shape);
     }
 
+    __aicore__ __attribute__((noinline)) void PrefetchRaw(
+        GM_ADDR a, GM_ADDR sa, GM_ADDR b, GM_ADDR sb,
+        uint32_t rows, uint32_t cols, uint32_t k, bool bypassB, bool bypassSB, bool withA)
+    {
+#if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
+        if (k_ >= 64U && (k_ % 64U == 0U) && cols == 256U && k == k_) {
+            const uint32_t sk = ::CeilDiv(k_, 64U) * 2U;
+            auto bv = GlobalViewRaw<B>(b, bypassB, tla::MakeLayout<B, BLayout>(k_, n_));
+            auto sbv = GlobalViewRaw<SB>(sb, bypassSB, tla::MakeMxScaleLayout<SB, Col, true>(sk, n_));
+            auto bt = tla::GetTile(bv, tla::MakeCoord(0, 0), tla::MakeShape(k, cols));
+            auto sbt = tla::GetTile(sbv, tla::MakeCoord(0, 0), tla::MakeShape(sk, cols));
+            if (withA) {
+                auto av = GlobalViewRaw<A>(a, false, tla::MakeLayout<A, Row>(rows, k_));
+                auto sav = GlobalViewRaw<SA>(sa, false, tla::MakeMxScaleLayout<SA, Row, false>(rows, sk));
+                auto at = tla::GetTile(av, tla::MakeCoord(0, 0), tla::MakeShape(rows, k));
+                auto sat = tla::GetTile(sav, tla::MakeCoord(0, 0), tla::MakeShape(rows, sk));
+                block_.PrefetchTile(at, sat, bt, sbt, rows, cols, k);
+            } else {
+                block_.PrefetchWeight(bt, sbt, cols, k);
+            }
+        }
+#else
+        (void)a; (void)sa; (void)b; (void)sb; (void)rows; (void)cols; (void)k; (void)bypassB; (void)bypassSB; (void)withA;
+#endif
+    }
+
+    template <uint32_t FixedN, uint32_t FixedK>
+    __aicore__ __attribute__((noinline)) void RunRawFixed(
+        GM_ADDR a, GM_ADDR b, GM_ADDR sa, GM_ADDR sb, GM_ADDR c,
+        uint32_t rows, uint32_t cols, uint32_t k, bool bypassB, bool bypassSB)
+    {
+        const uint32_t parentK = FixedK ? FixedK : k_;
+        const uint32_t parentN = FixedN ? FixedN : n_;
+        const uint32_t actM = (FixedN && FixedK) ? 256U : rows;
+        const uint32_t actN = (FixedN && FixedK) ? 256U : cols;
+        const uint32_t actK = FixedK ? FixedK : k;
+        const uint32_t scaleK = ::CeilDiv(parentK, 64U) * 2U;
+        auto av = GlobalViewRaw<A>(a, false, tla::MakeLayout<A, Row>(actM, parentK));
+        auto bv = GlobalViewRaw<B>(b, bypassB, tla::MakeLayout<B, BLayout>(parentK, parentN));
+        auto sav = GlobalViewRaw<SA>(sa, false, tla::MakeMxScaleLayout<SA, Row, false>(actM, scaleK));
+        auto sbv = GlobalViewRaw<SB>(sb, bypassSB, tla::MakeMxScaleLayout<SB, Col, true>(scaleK, parentN));
+        auto cv = GlobalViewRaw<C>(c, false, tla::MakeLayout<C, Row>(actM, parentN));
+        auto at = tla::GetTile(av, tla::MakeCoord(0, 0), tla::MakeShape(actM, actK));
+        auto bt = tla::GetTile(bv, tla::MakeCoord(0, 0), tla::MakeShape(actK, actN));
+        auto sat = tla::GetTile(sav, tla::MakeCoord(0, 0), tla::MakeShape(actM, scaleK));
+        auto sbt = tla::GetTile(sbv, tla::MakeCoord(0, 0), tla::MakeShape(scaleK, actN));
+        auto ct = tla::GetTile(cv, tla::MakeCoord(0, 0), tla::MakeShape(actM, actN));
+        block_(at, bt, ct, Catlass::GemmCoord{actM, actN, actK}, sat, sbt);
+    }
+
+    __aicore__ inline void RunRaw(
+        GM_ADDR a, GM_ADDR b, GM_ADDR sa, GM_ADDR sb, GM_ADDR c,
+        uint32_t rows, uint32_t cols, uint32_t k, bool bypassB, bool bypassSB)
+    {
+#if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE
+        if (rows == 256U && cols == 256U && k == k_) {
+            if (n_ == 7168U && k_ == 2560U) { RunRawFixed<7168, 2560>(a, b, sa, sb, c, rows, cols, k, bypassB, bypassSB); return; }
+            if (n_ == 5120U && k_ == 7168U) { RunRawFixed<5120, 7168>(a, b, sa, sb, c, rows, cols, k, bypassB, bypassSB); return; }
+            if (n_ == 6144U && k_ == 2560U) { RunRawFixed<6144, 2560>(a, b, sa, sb, c, rows, cols, k, bypassB, bypassSB); return; }
+            if (n_ == 5120U && k_ == 6144U) { RunRawFixed<5120, 6144>(a, b, sa, sb, c, rows, cols, k, bypassB, bypassSB); return; }
+            if (n_ == 7168U && k_ == 3072U) { RunRawFixed<7168, 3072>(a, b, sa, sb, c, rows, cols, k, bypassB, bypassSB); return; }
+            if (n_ == 6144U && k_ == 7168U) { RunRawFixed<6144, 7168>(a, b, sa, sb, c, rows, cols, k, bypassB, bypassSB); return; }
+            // L96: Constant-folded K-loop specializations for 200B (H=5120, F=1536) and P2 Small (H=3584, F=1792).
+            if (n_ == 5120U && k_ == 1536U) { RunRawFixed<5120, 1536>(a, b, sa, sb, c, rows, cols, k, bypassB, bypassSB); return; }
+            if (n_ == 3072U && k_ == 5120U) { RunRawFixed<3072, 5120>(a, b, sa, sb, c, rows, cols, k, bypassB, bypassSB); return; }
+            if (n_ == 3584U && k_ == 1792U) { RunRawFixed<3584, 1792>(a, b, sa, sb, c, rows, cols, k, bypassB, bypassSB); return; }
+            if (n_ == 3584U && k_ == 3584U) { RunRawFixed<3584, 3584>(a, b, sa, sb, c, rows, cols, k, bypassB, bypassSB); return; }
+        }
+#endif
+        RunRawFixed<0, 0>(a, b, sa, sb, c, rows, cols, k, bypassB, bypassSB);
+    }
+
     template <class TB, class TSB>
     __aicore__ inline void PrefetchWeight(TB& b, TSB& sb, const BlockShape& shape)
     {
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
-        if (k_ >= 64U && (k_ % 64U == 0U)) {
-            const uint32_t cols = AscendC::Std::get<1>(shape);
-            const uint32_t k = AscendC::Std::get<2>(shape);
-            if (cols != 256U || k != k_) return;
-            const uint32_t sk = ::CeilDiv(k_, 64U) * 2U;
-            auto bv = GlobalView<B>(b, tla::MakeLayout<B, BLayout>(k_, n_));
-            auto sv = GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, Col, true>(sk, n_));
-            auto bt = tla::GetTile(bv, tla::MakeCoord(0, 0), tla::MakeShape(k, cols));
-            auto st = tla::GetTile(sv, tla::MakeCoord(0, 0), tla::MakeShape(sk, cols));
-            block_.PrefetchWeight(bt, st, cols, k);
-        }
+        const bool bypassB =
+            b.Engine().GetCacheMode() == static_cast<uint8_t>(AscendC::Te::CacheMode::CACHE_MODE_DISABLE);
+        const bool bypassSB =
+            sb.Engine().GetCacheMode() == static_cast<uint8_t>(AscendC::Te::CacheMode::CACHE_MODE_DISABLE);
+        PrefetchRaw(nullptr, nullptr, reinterpret_cast<GM_ADDR>(b.Data().Get()),
+                    reinterpret_cast<GM_ADDR>(sb.Data().Get()), 0U,
+                    static_cast<uint32_t>(AscendC::Std::get<1>(shape)),
+                    static_cast<uint32_t>(AscendC::Std::get<2>(shape)), bypassB, bypassSB, false);
 #endif
     }
 
@@ -121,48 +199,46 @@ public:
     __aicore__ inline void PrefetchTile(TA& a, TSA& sa, TB& b, TSB& sb, const BlockShape& shape)
     {
 #if DEEPEP_MEGAMOE_W8A8_WEIGHT_PREFETCH
-        if (k_ >= 64U && (k_ % 64U == 0U)) {
-            const uint32_t rows = AscendC::Std::get<0>(shape);
-            const uint32_t cols = AscendC::Std::get<1>(shape);
-            const uint32_t k = AscendC::Std::get<2>(shape);
-            if (cols != 256U || k != k_) return;
-            const uint32_t sk = ::CeilDiv(k_, 64U) * 2U;
-            auto av = GlobalView<A>(a, tla::MakeLayout<A, Row>(rows, k_));
-            auto sav = GlobalView<SA>(sa, tla::MakeMxScaleLayout<SA, Row, false>(rows, sk));
-            auto bv = GlobalView<B>(b, tla::MakeLayout<B, BLayout>(k_, n_));
-            auto sbv = GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, Col, true>(sk, n_));
-            auto at = tla::GetTile(av, tla::MakeCoord(0, 0), tla::MakeShape(rows, k));
-            auto sat = tla::GetTile(sav, tla::MakeCoord(0, 0), tla::MakeShape(rows, sk));
-            auto bt = tla::GetTile(bv, tla::MakeCoord(0, 0), tla::MakeShape(k, cols));
-            auto sbt = tla::GetTile(sbv, tla::MakeCoord(0, 0), tla::MakeShape(sk, cols));
-            block_.PrefetchTile(at, sat, bt, sbt, rows, cols, k);
-        }
+        const bool bypassB =
+            b.Engine().GetCacheMode() == static_cast<uint8_t>(AscendC::Te::CacheMode::CACHE_MODE_DISABLE);
+        const bool bypassSB =
+            sb.Engine().GetCacheMode() == static_cast<uint8_t>(AscendC::Te::CacheMode::CACHE_MODE_DISABLE);
+        PrefetchRaw(reinterpret_cast<GM_ADDR>(a.Data().Get()), reinterpret_cast<GM_ADDR>(sa.Data().Get()),
+                    reinterpret_cast<GM_ADDR>(b.Data().Get()), reinterpret_cast<GM_ADDR>(sb.Data().Get()),
+                    static_cast<uint32_t>(AscendC::Std::get<0>(shape)),
+                    static_cast<uint32_t>(AscendC::Std::get<1>(shape)),
+                    static_cast<uint32_t>(AscendC::Std::get<2>(shape)), bypassB, bypassSB, true);
 #endif
     }
 
     template <class TA, class TB, class TSA, class TSB, class TBias, class TC>
     __aicore__ inline void operator()(TA& a, TB& b, TSA& sa, TSB& sb, TBias&, TC& c, const BlockShape& shape)
     {
-#if DEEPEP_MEGAMOE_W8A8_INDEPENDENT_SCALE
-        // Specialize only the parent strides and loop trip count. The actual
-        // M/N tile, each K128 MMAD and its accumulation order are unchanged.
-        if (AscendC::Std::get<0>(shape) == 256 && AscendC::Std::get<1>(shape) == 256 &&
-            AscendC::Std::get<2>(shape) == k_) {
-            if (n_ == 7168 && k_ == 2560) { RunFixed<7168, 2560>(a,b,sa,sb,c,shape); return; }
-            if (n_ == 5120 && k_ == 7168) { RunFixed<5120, 7168>(a,b,sa,sb,c,shape); return; }
+        if constexpr (std::is_same_v<AscendC::Te::GetMemLocation<TC>, AscendC::Te::Location::UB>) {
+            RunFixedUb(a, b, sa, sb, c, shape);
+        } else {
+            const bool bypassB =
+                b.Engine().GetCacheMode() == static_cast<uint8_t>(AscendC::Te::CacheMode::CACHE_MODE_DISABLE);
+            const bool bypassSB =
+                sb.Engine().GetCacheMode() == static_cast<uint8_t>(AscendC::Te::CacheMode::CACHE_MODE_DISABLE);
+            RunRaw(reinterpret_cast<GM_ADDR>(a.Data().Get()), reinterpret_cast<GM_ADDR>(b.Data().Get()),
+                   reinterpret_cast<GM_ADDR>(sa.Data().Get()), reinterpret_cast<GM_ADDR>(sb.Data().Get()),
+                   reinterpret_cast<GM_ADDR>(c.Data().Get()),
+                   static_cast<uint32_t>(AscendC::Std::get<0>(shape)),
+                   static_cast<uint32_t>(AscendC::Std::get<1>(shape)),
+                   static_cast<uint32_t>(AscendC::Std::get<2>(shape)), bypassB, bypassSB);
         }
-#endif
-        RunFixed<0, 0>(a,b,sa,sb,c,shape);
     }
 
-    template <uint32_t FixedN, uint32_t FixedK, class TA, class TB, class TSA, class TSB, class TC>
-    __aicore__ inline void RunFixed(TA& a, TB& b, TSA& sa, TSB& sb, TC& c, const BlockShape& shape)
+    template <class TA, class TB, class TSA, class TSB, class TC>
+    __aicore__ __attribute__((noinline, cold)) void RunFixedUb(
+        TA& a, TB& b, TSA& sa, TSB& sb, TC& c, const BlockShape& shape)
     {
-        const uint32_t parentK = FixedK ? FixedK : k_;
-        const uint32_t parentN = FixedN ? FixedN : n_;
+        const uint32_t parentK = k_;
+        const uint32_t parentN = n_;
         const uint32_t rows = AscendC::Std::get<0>(shape);
         const uint32_t cols = AscendC::Std::get<1>(shape);
-        const uint32_t k = FixedK ? FixedK : AscendC::Std::get<2>(shape);
+        const uint32_t k = AscendC::Std::get<2>(shape);
         const uint32_t scaleK = ::CeilDiv(parentK, 64U) * 2U;
         auto av = GlobalView<A>(a, tla::MakeLayout<A, Row>(rows, parentK));
         auto bv = GlobalView<B>(b, tla::MakeLayout<B, BLayout>(parentK, parentN));
@@ -172,17 +248,11 @@ public:
         auto bt = tla::GetTile(bv, tla::MakeCoord(0, 0), tla::MakeShape(k, cols));
         auto sat = tla::GetTile(sav, tla::MakeCoord(0, 0), tla::MakeShape(rows, scaleK));
         auto sbt = tla::GetTile(sbv, tla::MakeCoord(0, 0), tla::MakeShape(scaleK, cols));
-        if constexpr (std::is_same_v<AscendC::Te::GetMemLocation<TC>, AscendC::Te::Location::UB>) {
-            AscendC::LocalTensor<C> ub(AscendC::TPosition::VECCALC, reinterpret_cast<uint64_t>(c.Data().Get()),
-                                       rows * 256U);
-            auto cv = tla::MakeTensor(ub, tla::MakeLayout<C, Row>(rows, 256U), Catlass::Arch::PositionUB{});
-            auto ct = tla::GetTile(cv, tla::MakeCoord(0, 0), tla::MakeShape(rows, cols));
-            block_(at, bt, ct, Catlass::GemmCoord{rows, cols, k}, sat, sbt);
-        } else {
-            auto cv = GlobalView<C>(c, tla::MakeLayout<C, Row>(rows, parentN));
-            auto ct = tla::GetTile(cv, tla::MakeCoord(0, 0), tla::MakeShape(rows, cols));
-            block_(at, bt, ct, Catlass::GemmCoord{rows, cols, k}, sat, sbt);
-        }
+        AscendC::LocalTensor<C> ub(AscendC::TPosition::VECCALC, reinterpret_cast<uint64_t>(c.Data().Get()),
+                                   rows * 256U);
+        auto cv = tla::MakeTensor(ub, tla::MakeLayout<C, Row>(rows, 256U), Catlass::Arch::PositionUB{});
+        auto ct = tla::GetTile(cv, tla::MakeCoord(0, 0), tla::MakeShape(rows, cols));
+        block_(at, bt, ct, Catlass::GemmCoord{rows, cols, k}, sat, sbt);
     }
 };
 }  // namespace MegaMoeImpl::GmmKernel

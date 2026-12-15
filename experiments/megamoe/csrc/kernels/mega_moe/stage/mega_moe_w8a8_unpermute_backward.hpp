@@ -102,10 +102,24 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
     }
     const uint32_t width = 8192, tiles = (a.hidden + width - 1) / width;
     constexpr uint32_t kInSlotBytes = 57344U;
+    // L44 + L94: pace large-batch backward unpermute to 16 AIVs (stride 4) ONLY for heavy-F/large-H
+    // AIC-bound shapes (F>=2048, H>=6144, e.g. 1T/Flash/Pro) where AIC dW1 is still active during
+    // Unpermute. On small-F/small-H shapes (200B F=1536, P2 Small F=1792, P1/P2 mild), AIC dW1 finishes
+    // before or alongside Unpermute, so pacing to 16 AIVs exposed 532-718 us at the tail; using all
+    // 64 AIVs (activeStride=1) cuts exposed Unpermute by ~335-395 us (-6.4% to -8.2% Bwd).
+    uint32_t activeStride = 1U;
+    if (backward && a.world >= 4U && a.tokens >= 2048U && Total() >= 16384U &&
+        a.ffn >= 2048U && a.hidden >= 6144U && (VCores() % 4U == 0U)) {
+        activeStride = 4U;
+    }
+    const bool participates = (VCore() % activeStride) == 0U;
+    const uint32_t activeId = VCore() / activeStride;
+    const uint32_t activeWorkers = VCores() / activeStride;
     LocalTensor<float> temp{TPosition::VECCALC, 114688U, 8192};
     LocalTensor<float> sum{TPosition::VECCALC, 147456U, 8192};
     LocalTensor<bfloat16_t> sharedGateBuf{TPosition::VECIN, 212992U, 8192};
     LocalTensor<bfloat16_t> sharedUpBuf{TPosition::VECIN, 229376U, 8192};
+    if (participates) {
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
     SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
@@ -113,7 +127,7 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
     uint32_t outputSlot = 0;
     const uint64_t peerResultBase = reinterpret_cast<uint64_t>(Peer(a.rank, peer.result));
-    for (uint64_t task = VCore(); task < uint64_t(a.tokens) * tiles; task += VCores(), outputSlot ^= 1) {
+    for (uint64_t task = activeId; task < uint64_t(a.tokens) * tiles; task += activeWorkers, outputSlot ^= 1) {
         const uint32_t token = task / tiles, col = (task % tiles) * width,
                        n = a.hidden - col < width ? a.hidden - col : width;
         LocalTensor<bfloat16_t> result{TPosition::VECOUT, 180224U + outputSlot * 16384U, 8192};
@@ -217,6 +231,7 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
         WaitFlag<HardEvent::V_MTE3>(outId);
         GlobalTensor<bfloat16_t> output;
         output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.output) + uint64_t(token) * a.hidden + col);
+        output.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         DataCopyPad(output, result, DataCopyExtParams{1, n * 2, 0, 0, 0});
         SetFlag<HardEvent::MTE3_V>(outId);
     }
@@ -225,6 +240,7 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward)
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    }
     PipeBarrier<PIPE_ALL>();
     if (backward) CopyTopkGradient();
 }

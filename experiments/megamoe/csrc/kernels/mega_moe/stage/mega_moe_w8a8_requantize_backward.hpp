@@ -53,8 +53,10 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
             GlobalTensor<int8_t> gd, gs;
             gd.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(dataAddress));
             gs.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(scaleAddress));
+            // L75a: gs issues 4-byte strided loads per row — CACHE_MODE_NORMAL prevents 16x DRAM
+            // read amplification, while keeping gd CACHE_MODE_DISABLE avoids evicting dW inputs from L2.
             gd.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-            gs.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            gs.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_NORMAL);
             DataCopyPad(dBuf, gd, DataCopyExtParams{uint16_t(valid), columns, width - columns, (128U - columns) / 32U, 0},
                         DataCopyPadExtParams<int8_t>{false, 0, 0, 0});
             DataCopyPad(sBuf, gs, DataCopyExtParams{uint16_t(valid), columns / 32U, (width - columns) / 32U, 0, 0},

@@ -31,7 +31,11 @@ static torch::Tensor AllocateW8ForwardStaging(const MegaMoeTilingData& t, const 
 #ifdef DEEPEP_MEGAMOE_UDMA
     if (t.udmaStages & MegaMoeTransport::ForwardDispatch) {
         const int64_t wire = AlignUp(int64_t{2} * t.h, int64_t{512}) + AlignUp(int64_t{4} * t.topK, int64_t{512}) + 512;
-        dispatchScratch = int64_t{t.aicNum} * t.dispatchBufferConfig.bufferCount * wire;
+        // L84 + L96: Double Forward Dispatch UDMA GET staging (Q_get: 12 -> 24) on multi-node EP>=16
+        // AND small-H EP=8 (H<=5120, e.g. P2 Small H=3584, 200B H=5120) so small-row GETs saturate BDP,
+        // while keeping EP=8 H>5120 (1T B7) and EP<8 100% unchanged; also honor tuned dispatch window.
+        const int64_t stagingScale = (t.epWorldSize >= 16U || (t.epWorldSize >= 8U && t.h <= 5120U)) ? 2 : 1;
+        dispatchScratch = int64_t{t.aicNum} * t.dispatchBufferConfig.bufferCount * stagingScale * wire;
         if (MegaMoeTransport::UseTunedDispatchWindow(t)) {
             const int64_t recordBytes = t.bf16Dispatch
                 ? MegaMoeImpl::Bf16DispatchLayout(t.h, t.topK).wireBytes
