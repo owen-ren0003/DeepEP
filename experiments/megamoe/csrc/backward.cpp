@@ -415,7 +415,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         c10_npu::NPUCachingAllocator::recordStream(peers_.storage().data_ptr(), stream);
     }
     a.peers = address(peers_);
-    a.udmaStages = W8A8TrainingTransport(udma_stages) | W8A8RuntimeContentionFlags();
+    a.udmaStages = W8A8TrainingTransport(udma_stages) | W8A8RuntimeContentionFlags(static_cast<uint32_t>(world_));
 #ifdef DEEPEP_MEGAMOE_UDMA
     if (dispatch_qp_plan_.defined() && !recompute && !dispatch_bf16 &&
         (udma_stages & MegaMoeTransport::BackwardDispatch)) {

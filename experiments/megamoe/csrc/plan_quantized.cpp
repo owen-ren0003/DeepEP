@@ -18,6 +18,7 @@
 #include "kernels/mega_moe/common/mega_moe_workspace.hpp"
 #include "kernels/mega_moe/mc2_common/mc2_moe_context.hpp"
 #include "plan_quantized_buffers.hpp"
+#include "w8a8_udma_policy.hpp"
 
 namespace deepep::megamoe {
 namespace {
@@ -259,6 +260,10 @@ void ConfigureSharedWaveRouting(MegaMoeTilingData& tiling, uint32_t ub)
 {
     SetSendMaskConfigs(tiling, ub, true);
 }
+void ConfigureW8A8SendMask(MegaMoeTilingData& tiling, uint32_t ub)
+{
+    SetSendMaskConfigs(tiling, ub, false);
+}
 
 uint32_t InferenceMaxRecvTokens(uint32_t max_tokens, uint32_t world, uint32_t topk, uint32_t local_experts)
 {
@@ -330,17 +335,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
             tiling_.maxOutputSize = std::min(tiling_.maxOutputSize, static_cast<uint32_t>(max_recv_tokens));
         }
         tiling_.topkWeightsPrefetch = 1;
-        // L60 (L2-Resident Expert-Aligned m4 Wave Sizing): keep large-batch W8A8 training waves at
-        // 4 M-groups (24-26 MiB active scratch << 128 MiB L2) across B7, Flash, Pro, and EP=4.
-        // Eliminates Pro's 1-M-group stub waves (16 = 4x4 vs 3+3+3+3+3+1) while keeping W1+W2
-        // 100% L2-resident across all 4 waves of each expert and pairing with L61a Lockstep GMM1.
-        const uint32_t est_rows_per_exp =
-            tiling_.moeExpertPerRank ? (tiling_.bs * tiling_.topK) / tiling_.moeExpertPerRank : 0U;
-        const uint32_t est_exp_mg = CeilDiv(est_rows_per_exp, MegaMoeImpl::L1_TILE_M_256);
-        if (tiling_.sharedExpertNum == 0U && tiling_.bs >= 2048U && tiling_.moeExpertPerRank <= 16U &&
-            tiling_.epWorldSize > 2U && est_exp_mg >= 4U && tiling_.mGroupsPerWave < 4U) {
-            tiling_.mGroupsPerWave = 4U;
-        }
+        // Preserve base mGroupsPerWave in tiling_ so reused Plans honor per-call
+        // DEEPEP_MEGAMOE_SHARED_L2 flags in Plan::training_forward (ApplyW8A8L60WavePolicy).
         const uint32_t wave_rows = tiling_.mGroupsPerWave * MegaMoeImpl::L1_TILE_M_256;
         tiling_.scratchWaveSlots = shared_experts == 0 && MegaMoeImpl::WaveScratchRows(
                                                               tiling_.maxOutputSize, wave_rows) < tiling_.maxOutputSize
@@ -354,6 +350,21 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     static_assert(sizeof(MegaMoeTilingData) == 224, "MegaMoE tiling ABI changed");
     const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling_);
     int64_t workspace_bytes = info.workspaceSize;
+    if (w8a8_training) {
+        // Ensure workspace accommodates the per-call L60 m4 wave upgrade when SHARED_L2=0.
+        auto l60_tiling = tiling_;
+        l60_tiling.runtimeFlags = 0U;
+        if (ApplyW8A8L60WavePolicy(l60_tiling)) {
+            if (l60_tiling.scratchWaveSlots != 0U) {
+                const uint32_t l60_wave_rows = l60_tiling.mGroupsPerWave * MegaMoeImpl::L1_TILE_M_256;
+                l60_tiling.scratchWaveSlots =
+                    MegaMoeImpl::WaveScratchRows(l60_tiling.maxOutputSize, l60_wave_rows) < l60_tiling.maxOutputSize
+                        ? MegaMoeImpl::kWaveScratchSlots
+                        : 0U;
+            }
+            workspace_bytes = std::max(workspace_bytes, MegaMoeImpl::WorkspaceInfo(nullptr, &l60_tiling).workspaceSize);
+        }
+    }
     if (optimized_shape && symmetric_bytes >= optimized_required) {
         auto optimized = MakeOptimizedPlan(
             tiling_.bs, tiling_.h, tiling_.hiddenDim, tiling_.topK, tiling_.moeExpertPerRank, tiling_.epWorldSize,

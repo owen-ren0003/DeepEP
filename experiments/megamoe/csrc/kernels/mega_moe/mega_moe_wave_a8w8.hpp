@@ -370,7 +370,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Init(
     // L60 (L2-Resident Expert-Aligned m4 Wave Sizing): upgrade flat-scratch large-batch W8A8
     // training waves (e.g. Pro legacy m3 with 1-M-group stub waves) to m4 (24-26 MiB active
     // scratch << 128 MiB L2), keeping W1+W2 100% L2-resident across all 4 waves per expert
-    // while enabling L61a Paired-Column Lockstep Unpaired GMM1 across B7, Flash, Pro, and EP=2/4.
+    // while enabling L61a Paired-Column Lockstep Unpaired GMM1 across B7, Flash, Pro, and EP=4/8.
     // Guarded off under sharedL2_ (spatial core sharing or DEEPEP_MEGAMOE_SHARED_L2=1).
     if constexpr (TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT) {
 #ifndef DEEPEP_MEGAMOE_L60_MGROUPS

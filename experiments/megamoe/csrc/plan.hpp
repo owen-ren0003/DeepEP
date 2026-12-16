@@ -31,6 +31,7 @@ void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world);
 
 void ConfigureSavedBf16Dispatch(MegaMoeTilingData& tiling, uint32_t ub);
 void ConfigureSharedWaveRouting(MegaMoeTilingData& tiling, uint32_t ub);
+void ConfigureW8A8SendMask(MegaMoeTilingData& tiling, uint32_t ub);
 
 struct W8A8ForwardState {
     torch::Tensor counts;

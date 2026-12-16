@@ -175,3 +175,110 @@ int main(int, char** argv) {
             else:
                 expected = "none"
             subprocess.run([str(output), expected], env=env, check=True, timeout=10)
+
+
+def test_l60_wave_policy_shared_l2_and_ep2_guards(tmp_path):
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    if compiler is None:
+        pytest.skip("C++17 compiler is required")
+    check = tmp_path / "c10/util/Exception.h"
+    check.parent.mkdir(parents=True)
+    check.write_text(
+        "#include <stdexcept>\n"
+        "#define TORCH_CHECK(ok, msg) do { if (!(ok)) throw std::runtime_error(msg); } while (false)\n"
+    )
+    source = tmp_path / "l60_policy.cpp"
+    source.write_text(
+        r'''
+#include "w8a8_udma_policy.hpp"
+#include <cassert>
+
+struct MockTiling {
+    uint32_t bs = 4096;
+    uint32_t topK = 8;
+    uint32_t moeExpertPerRank = 8;
+    uint32_t sharedExpertNum = 0;
+    uint32_t epWorldSize = 8;
+    uint32_t aicNum = 32;
+    uint32_t mGroupsPerWave = 2;
+    uint32_t runtimeFlags = 0;
+};
+
+int main(int, char** argv) {
+    using namespace MegaMoeTransport;
+    const std::string_view mode = argv[1];
+    const MockTiling base{};
+
+    // Verify per-call copy semantics (reused Plan does not mutate base tiling).
+    MockTiling call = base;
+    call.runtimeFlags = deepep::megamoe::W8A8RuntimeContentionFlags(call.epWorldSize);
+    const bool upgraded = deepep::megamoe::ApplyW8A8L60WavePolicy(call);
+    assert(base.mGroupsPerWave == 2U);
+
+    if (mode == "shared_l2_on") {
+        assert(UseSharedL2Guard(call.runtimeFlags));
+        assert(!upgraded);
+        assert(call.mGroupsPerWave == 2U);
+    } else if (mode == "shared_l2_off") {
+        assert(!UseSharedL2Guard(call.runtimeFlags));
+        assert(upgraded);
+        assert(call.mGroupsPerWave == 4U);
+    } else if (mode == "ep2_comm_gate") {
+        const uint32_t ep2Flags = deepep::megamoe::W8A8RuntimeContentionFlags(2U);
+        const uint32_t ep4Flags = deepep::megamoe::W8A8RuntimeContentionFlags(4U);
+        const uint32_t ep8Flags = deepep::megamoe::W8A8RuntimeContentionFlags(8U);
+        assert(!UseConcurrentCommPacing(ep2Flags));
+        assert(UseSharedL2Guard(ep2Flags));
+        assert(UseConcurrentCommPacing(ep4Flags));
+        assert(UseConcurrentCommPacing(ep8Flags));
+    } else {
+        // Spatial core sharing (<32 AICs), EP<=2, shared experts, small batch must not upgrade.
+        MockTiling splitCores = base;
+        splitCores.aicNum = 16U;
+        assert(!deepep::megamoe::ApplyW8A8L60WavePolicy(splitCores));
+        assert(splitCores.mGroupsPerWave == 2U);
+
+        MockTiling ep2 = base;
+        ep2.epWorldSize = 2U;
+        assert(!deepep::megamoe::ApplyW8A8L60WavePolicy(ep2));
+        assert(ep2.mGroupsPerWave == 2U);
+
+        MockTiling withShared = base;
+        withShared.sharedExpertNum = 1U;
+        assert(!deepep::megamoe::ApplyW8A8L60WavePolicy(withShared));
+        assert(withShared.mGroupsPerWave == 2U);
+
+        MockTiling smallBs = base;
+        smallBs.bs = 1024U;
+        assert(!deepep::megamoe::ApplyW8A8L60WavePolicy(smallBs));
+        assert(smallBs.mGroupsPerWave == 2U);
+    }
+    return 0;
+}
+'''
+    )
+    csrc = Path(__file__).resolve().parents[2] / "csrc"
+    output = tmp_path / ("l60_policy.exe" if os.name == "nt" else "l60_policy")
+    subprocess.run(
+        [compiler, "-std=c++17", f"-I{tmp_path}", f"-I{csrc}", str(source), "-o", str(output)],
+        check=True,
+        timeout=90,
+    )
+    # Reused-plan sequence: SHARED_L2=0 -> 1 -> 0
+    for l2_val, mode in (("0", "shared_l2_off"), ("1", "shared_l2_on"), (None, "shared_l2_off")):
+        env = os.environ.copy()
+        env.pop("DEEPEP_MEGAMOE_CONCURRENT_COMM", None)
+        if l2_val is None:
+            env.pop("DEEPEP_MEGAMOE_SHARED_L2", None)
+        else:
+            env["DEEPEP_MEGAMOE_SHARED_L2"] = l2_val
+        subprocess.run([str(output), mode], env=env, check=True, timeout=10)
+    # Structural guards (aicNum < 32, EP=2, sharedExpertNum > 0, bs < 2048)
+    env = os.environ.copy()
+    env.pop("DEEPEP_MEGAMOE_SHARED_L2", None)
+    env.pop("DEEPEP_MEGAMOE_CONCURRENT_COMM", None)
+    subprocess.run([str(output), "guards"], env=env, check=True, timeout=10)
+    # CONCURRENT_COMM=1 gated off on EP=2 while SHARED_L2=1 stays active
+    env["DEEPEP_MEGAMOE_CONCURRENT_COMM"] = "1"
+    env["DEEPEP_MEGAMOE_SHARED_L2"] = "1"
+    subprocess.run([str(output), "ep2_comm_gate"], env=env, check=True, timeout=10)
