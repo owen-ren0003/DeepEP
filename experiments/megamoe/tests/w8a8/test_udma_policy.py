@@ -282,3 +282,49 @@ int main(int, char** argv) {
     env["DEEPEP_MEGAMOE_CONCURRENT_COMM"] = "1"
     env["DEEPEP_MEGAMOE_SHARED_L2"] = "1"
     subprocess.run([str(output), "ep2_comm_gate"], env=env, check=True, timeout=10)
+
+
+def test_coarse_forward_comm_turns_policy(tmp_path):
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    if compiler is None:
+        pytest.skip("C++17 compiler is required")
+    source = tmp_path / "coarse_fwd_comm.cpp"
+    source.write_text(
+        r'''
+#include "kernels/mega_moe/common/mega_moe_transport.hpp"
+#include <cassert>
+
+int main() {
+    using namespace MegaMoeTransport;
+    // Wire-bound low-peer EP<8 always uses fine-grained turns.
+    assert(!UseCoarseForwardCommTurns(2U, 2U, 0U));
+    assert(!UseCoarseForwardCommTurns(2U, 0U, 0U));
+    assert(!UseCoarseForwardCommTurns(4U, 4U, 0U));
+    assert(!UseCoarseForwardCommTurns(4U, 8U, 0U));
+    assert(!UseCoarseForwardCommTurns(4U, 0U, 0U));
+
+    // Full-mesh single-node EP=8 (or 16-card single-node pod) uses coarse turns unless paced.
+    assert(UseCoarseForwardCommTurns(8U, 8U, 0U));
+    assert(UseCoarseForwardCommTurns(8U, 0U, 0U));
+    assert(UseCoarseForwardCommTurns(16U, 16U, 0U));
+    assert(!UseCoarseForwardCommTurns(8U, 8U, kContentionPaceComm));
+    assert(UseCoarseForwardCommTurns(8U, 8U, kContentionSharedL2));
+
+    // Multi-node EP>=16 (EP=16, EP=32, EP=64) is wire-bound and always uses fine-grained turns.
+    assert(!UseCoarseForwardCommTurns(16U, 8U, 0U));
+    assert(!UseCoarseForwardCommTurns(16U, 0U, 0U));
+    assert(!UseCoarseForwardCommTurns(32U, 8U, 0U));
+    assert(!UseCoarseForwardCommTurns(32U, 0U, 0U));
+    assert(!UseCoarseForwardCommTurns(64U, 8U, 0U));
+    return 0;
+}
+'''
+    )
+    csrc = Path(__file__).resolve().parents[2] / "csrc"
+    output = tmp_path / ("coarse_fwd_comm.exe" if os.name == "nt" else "coarse_fwd_comm")
+    subprocess.run(
+        [compiler, "-std=c++17", f"-I{csrc}", str(source), "-o", str(output)],
+        check=True,
+        timeout=90,
+    )
+    subprocess.run([str(output)], check=True, timeout=10)

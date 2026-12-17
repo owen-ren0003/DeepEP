@@ -493,14 +493,17 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
                         return CombineImpl::GetCombineDstRowIndex(
                             CombineImpl::LoadCombineTokenRoute(records, i + j), params);
                     };
-                    if (span >= 2U && common.worldSize > 2U) {
+                    const bool coarseCombine = MegaMoeTransport::UseCoarseForwardCommTurns(
+                        common.worldSize, params.tilingData->dispatchRanksPerNode, params.tilingData->runtimeFlags);
+                    if (span >= 2U && coarseCombine) {
                         MegaMoeUrma::PutIndexedRows<wait>(
                             dst, gmm2OutGlobal + uint64_t(tokenStart + i) * rowBytes, span, rowBytes,
                             route.dstRankId, qp, wqeScratch, EVENT_ID7, dstRow);
                     } else {
                         MegaMoeUrma::PutForwardRows<wait>(
                             dst, gmm2OutGlobal + uint64_t(tokenStart + i) * rowBytes, span, rowBytes,
-                            route.dstRankId, qp, nullptr, dstRow);
+                            route.dstRankId, qp, params.workspaceInfo.savedRoutesPtr ? scratch.wqeScratch : nullptr,
+                            dstRow);
                     }
                     if constexpr (!wait) {
                         asyncUrmaPeers->Mark<decltype(widePeers)::value>(route.dstRankId);

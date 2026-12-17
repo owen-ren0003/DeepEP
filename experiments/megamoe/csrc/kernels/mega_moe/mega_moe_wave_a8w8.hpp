@@ -801,8 +801,10 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         else MegaMoeUrma::DrainForwardPeers<false>(dirtyUrmaPeers, qp);
 #endif
     };
+    const bool coarseCommTurns = MegaMoeTransport::UseCoarseForwardCommTurns(
+        commonConfig_.worldSize, tokenDispatchConfig_.ranksPerNode, params_.tilingData->runtimeFlags);
     const uint32_t maxNonblockingGroups =
-        (useAsyncUrma && commonConfig_.worldSize > 2U) ? 4U : kW8A8CombineGroupsPerTurn;
+        (useAsyncUrma && coarseCommTurns) ? 4U : kW8A8CombineGroupsPerTurn;
     const auto send = [&](bool blocking) __aicore__ {
         if (!haveRange) {
             pending = PlanWave(sent, WaveWidth(sentWaves));
@@ -884,11 +886,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         uint32_t dispatchRows = 16;
 #ifdef DEEPEP_MEGAMOE_UDMA
         // A 16-row turn would prevent a steady segment from filling the transport window.
-        // Keep EP=2 at 16-row turns so single-peer URMA Combine is never starved by Dispatch.
+        // Keep wire-bound EP<8 and multi-node EP at 16-row turns so URMA Combine stays overlapped.
         if (MegaMoeTransport::UseTunedDispatchWindow(*params_.tilingData)) {
             dispatchRows = MegaMoeTransport::TunedDispatchWindowRows(*params_.tilingData);
         } else if ((params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
-                   commonConfig_.worldSize > 2U) {
+                   coarseCommTurns) {
             dispatchRows = 64U;
         }
 #endif

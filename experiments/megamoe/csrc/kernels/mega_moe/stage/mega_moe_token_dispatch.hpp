@@ -161,39 +161,21 @@ __aicore__ inline void PrefetchDispatchRows(const TokenDispatchConfig& context, 
     const uint32_t slots = context.bufferConfig.bufferCount;
     auto* staging = params.workspaceInfo.dispatchStaging + uint64_t(owner) * context.receiveRows * context.wireBytes;
     SyncFuncStatic<HardEvent::MTE2_S, MAX_DISPATCH_BUFFER_COUNT>();
-    // L96: Coalesce consecutive rows with contiguous source tokens into one larger UDMA GET WQE
-    // (up to 64 KiB / 16 rows), cutting Forward Dispatch WQE count 4-12x while staying byte-identical.
-    // Disable aggressive WQE coalescing under DEEPEP_MEGAMOE_CONCURRENT_COMM=1, EP<=2, or bs<=512.
-    const uint32_t topK = params.tilingData->topK;
-    const bool allowCoalesce = !MegaMoeTransport::UseConcurrentCommPacing(params.tilingData->runtimeFlags) &&
-                               params.tilingData->epWorldSize > 2U && params.tilingData->bs > 512U;
-    const uint32_t maxRunByBytes = (context.wireBytes >= 65536U) ? 1U : (65536U / context.wireBytes);
-    const uint32_t maxRun = allowCoalesce ? (maxRunByBytes < 16U ? maxRunByBytes : 16U) : 1U;
     aclshmemx_submit_state_t state{};
-    uint32_t queued = 0;
-    for (uint32_t i = 0; i < count;) {
-        const uint32_t baseTok = scratch.validTopkIndexTensor.GetValue(indexOffset + i) / topK;
-        uint32_t run = 1;
-        while (i + run < count && run < maxRun &&
-               (scratch.validTopkIndexTensor.GetValue(indexOffset + i + run) / topK) == baseTok + run) {
-            ++run;
-        }
-        auto* src = params.peermemInfo.quantTokenScalePtr + uint64_t(baseTok) * context.wireBytes;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t token = scratch.validTopkIndexTensor.GetValue(indexOffset + i) / params.tilingData->topK;
+        auto* src = params.peermemInfo.quantTokenScalePtr + uint64_t(token) * context.wireBytes;
         auto* dst = staging + uint64_t(i) * context.wireBytes;
-        const uint32_t bytes = run * context.wireBytes;
-        if (!scratch.wqeScratch || (i == 0 && run == count)) {
-            aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(dst, src, nullptr, bytes, peer, qp);
-        } else if (i + run == count || queued + 1 == slots) {
-            aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch.wqeScratch, bytes, peer, qp,
+        if (!scratch.wqeScratch || count == 1) {
+            aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(dst, src, nullptr, context.wireBytes, peer, qp);
+        } else if (i + 1 == count || (i + 1) % slots == 0) {
+            aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch.wqeScratch, context.wireBytes, peer, qp,
                                                EVENT_ID7, aclshmemx_submit_t(state));
             state = {};
-            queued = 0;
         } else {
-            aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch.wqeScratch, bytes, peer, qp,
+            aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch.wqeScratch, context.wireBytes, peer, qp,
                                                EVENT_ID7, aclshmemx_defer_t(state));
-            ++queued;
         }
-        i += run;
     }
     aclshmemx_udma_qp_quiet(peer, qp);
 }

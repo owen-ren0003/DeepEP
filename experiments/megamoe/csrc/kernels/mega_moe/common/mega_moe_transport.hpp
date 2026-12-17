@@ -44,6 +44,22 @@ bool UseSharedL2Guard(uint32_t flags)
 {
     return (flags & kContentionSharedL2) != 0U;
 }
+
+// Full-mesh single-node EP (e.g. EP=8 intra-node) is compute-bound, so coarser Forward UDMA
+// Combine/Dispatch turns and 8-WQE Combine doorbells keep AIV1 ahead of Cube waves.
+// Low-peer (EP<8) and multi-node (worldSize > ranksPerNode, e.g. EP=16/32) are wire-bound:
+// keep fine-grained RX/TX interleaving and 4-WQE PutForwardRows to avoid mid-Dispatch flush
+// stalls and burst congestion.
+inline __attribute__((always_inline))
+#if defined(__NPU_DEVICE__)
+__aicore__
+#endif
+bool UseCoarseForwardCommTurns(uint32_t worldSize, uint32_t ranksPerNode, uint32_t runtimeFlags = 0U)
+{
+    if (UseConcurrentCommPacing(runtimeFlags)) return false;
+    if (worldSize < 8U) return false;
+    return ranksPerNode > 0U ? (worldSize <= ranksPerNode) : (worldSize == 8U);
+}
 inline __attribute__((always_inline))
 #if defined(__NPU_DEVICE__)
 __aicore__
