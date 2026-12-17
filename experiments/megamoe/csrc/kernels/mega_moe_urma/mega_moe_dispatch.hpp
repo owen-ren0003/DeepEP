@@ -30,23 +30,35 @@ __aicore__ inline void GetIndexedRows(__gm__ uint8_t* destination, __gm__ uint8_
                                       uint32_t eventId, SourceRow sourceRow)
 {
     static_assert(RowsPerBatch > 0);
-    uint32_t first = 0;
-    while (first < rows) {
-        const uint32_t count = rows - first < RowsPerBatch ? rows - first : RowsPerBatch;
+    // L95: Coalesce consecutive rows with contiguous sourceRow indices into a single larger UDMA GET
+    // WQE (up to 64 KiB / 64 rows), cutting 112-160B MXFP8 scale WQEs by up to 64x and data WQEs by
+    // 12-18x while remaining byte-for-byte identical and falling back to run=1 on random routes.
+    const uint32_t maxRunByBytes = (rowBytes >= 65536U) ? 1U : (65536U / rowBytes);
+    const uint32_t maxRun = maxRunByBytes < 64U ? maxRunByBytes : 64U;
+    uint32_t row = 0;
+    while (row < rows) {
         aclshmemx_submit_state_t state{};
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t row = first + i;
+        uint32_t queued = 0;
+        while (row < rows && queued < RowsPerBatch) {
+            const uint32_t baseSrc = sourceRow(row);
+            uint32_t run = 1;
+            while (row + run < rows && run < maxRun && sourceRow(row + run) == baseSrc + run) {
+                ++run;
+            }
             auto* dst = destination + uint64_t(row) * rowBytes;
-            auto* src = symmetricSource + uint64_t(sourceRow(row)) * rowBytes;
-            if (i + 1 == count) {
-                aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch, rowBytes, peer, qp, eventId,
+            auto* src = symmetricSource + uint64_t(baseSrc) * rowBytes;
+            const uint32_t bytes = run * rowBytes;
+            const bool isLast = (row + run == rows) || (queued + 1 == RowsPerBatch);
+            if (isLast) {
+                aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch, bytes, peer, qp, eventId,
                                                    aclshmemx_submit_t(state));
             } else {
-                aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch, rowBytes, peer, qp, eventId,
+                aclshmemx_udma_qp_get_nbi<uint8_t>(dst, src, scratch, bytes, peer, qp, eventId,
                                                    aclshmemx_defer_t(state));
             }
+            row += run;
+            ++queued;
         }
-        first += count;
     }
     // Local GET completion. The stage publishes its existing ready flag after
     // completing any local conversion (MXFP8 data and scale for W8A8 dHp).

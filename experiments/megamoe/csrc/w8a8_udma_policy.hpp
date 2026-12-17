@@ -29,6 +29,46 @@ inline uint32_t W8A8TrainingTransport(uint32_t stages)
     return stages;
 }
 
+inline uint32_t W8A8RuntimeContentionFlags(uint32_t epWorldSize = 0U)
+{
+    uint32_t flags = 0U;
+    const char* commEnv = std::getenv("DEEPEP_MEGAMOE_CONCURRENT_COMM");
+    if (commEnv != nullptr) {
+        const std::string_view mode = commEnv;
+        TORCH_CHECK(mode == "0" || mode == "1", "DEEPEP_MEGAMOE_CONCURRENT_COMM must be 0 or 1");
+        // EP=2 has only a single remote peer; throttling UDMA GET/PUT windows starves single-link
+        // Backward dY Dispatch without relieving multi-peer fabric contention.
+        if (mode == "1" && (epWorldSize == 0U || epWorldSize > 2U)) {
+            flags |= MegaMoeTransport::kContentionPaceComm;
+        }
+    }
+    const char* l2Env = std::getenv("DEEPEP_MEGAMOE_SHARED_L2");
+    if (l2Env != nullptr) {
+        const std::string_view mode = l2Env;
+        TORCH_CHECK(mode == "0" || mode == "1", "DEEPEP_MEGAMOE_SHARED_L2 must be 0 or 1");
+        if (mode == "1") flags |= MegaMoeTransport::kContentionSharedL2;
+    }
+    return flags;
+}
+
+// L60 (L2-Resident Expert-Aligned m4 Wave Sizing): keep large-batch W8A8 training waves at
+// 4 M-groups (24-26 MiB active scratch << 128 MiB L2) across B7, Flash, Pro, and EP=4/8.
+// Suppressed when DEEPEP_MEGAMOE_SHARED_L2=1 or spatially shared AICores (< 32).
+template <class T>
+inline bool ApplyW8A8L60WavePolicy(T& t)
+{
+    const bool sharedL2 = MegaMoeTransport::UseSharedL2Guard(t.runtimeFlags) || (t.aicNum < 32U);
+    if (sharedL2 || t.sharedExpertNum != 0U || t.bs < 2048U || t.moeExpertPerRank == 0U ||
+        t.moeExpertPerRank > 16U || t.epWorldSize <= 2U || t.mGroupsPerWave >= 4U) {
+        return false;
+    }
+    const uint32_t estRowsPerExp = (t.bs * t.topK) / t.moeExpertPerRank;
+    const uint32_t estExpMg = (estRowsPerExp + 255U) / 256U;
+    if (estExpMg < 4U) return false;
+    t.mGroupsPerWave = 4U;
+    return true;
+}
+
 // A Gate/Up pair is one job. Grow a Wave only within its current GMM1
 // round budget, looking for an exact divisor of the nominal expert load.
 // A dense workspace may join two interior Waves if this saves an AIC round.

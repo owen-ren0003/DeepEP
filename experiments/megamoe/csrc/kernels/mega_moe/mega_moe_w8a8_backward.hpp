@@ -103,30 +103,30 @@ private:
         const uint32_t w = GetBlockNum();
         return (GetBlockIdx() + w - (offset % w)) % w;
     }
-    __aicore__ inline uint32_t ActiveExpertsBefore(uint32_t e) const
+    __aicore__ inline uint32_t ActiveExpertsBefore(uint32_t ord) const
     {
         uint32_t cnt = 0;
-        for (uint32_t i = 0; i < e; ++i) {
-            if (Rows(i)) ++cnt;
+        for (uint32_t i = 0; i < ord; ++i) {
+            if (Rows(ExecExpert(i))) ++cnt;
         }
         return cnt;
     }
-    __aicore__ inline uint32_t Dw2Start(uint32_t e) const
+    __aicore__ inline uint32_t Dw2Start(uint32_t ord) const
     {
         const uint32_t jobs = ((a.hidden + 255U) / 256U) * ((a.ffn + 255U) / 256U);
-        return RotatedStart(ActiveExpertsBefore(e) * jobs);
+        return RotatedStart(ActiveExpertsBefore(ord) * jobs);
     }
-    __aicore__ inline uint32_t Dw1Start(uint32_t e) const
+    __aicore__ inline uint32_t Dw1Start(uint32_t ord) const
     {
         const uint32_t jobs = ((2U * a.ffn + 255U) / 256U) * ((a.hidden + 255U) / 256U);
-        return RotatedStart((GetBlockNum() / 2U) + ActiveExpertsBefore(e) * jobs);
+        return RotatedStart((GetBlockNum() / 2U) + ActiveExpertsBefore(ord) * jobs);
     }
-    __aicore__ inline uint32_t DxStart(uint32_t e) const
+    __aicore__ inline uint32_t DxStart(uint32_t ord) const
     {
         uint32_t tiles = 0;
         const uint32_t nTiles = (a.hidden + 255U) / 256U;
-        for (uint32_t i = 0; i < e; ++i) {
-            const uint32_t m = Rows(i);
+        for (uint32_t i = 0; i < ord; ++i) {
+            const uint32_t m = Rows(ExecExpert(i));
             if (m) tiles += ((m + 255U) / 256U) * nTiles;
         }
         return RotatedStart(tiles);
@@ -134,7 +134,7 @@ private:
     __aicore__ inline bool CanRunReadyDw1Tile();
     __aicore__ inline Gemm::Params MakeDw1Params(uint32_t expert, uint32_t k) const;
     __aicore__ inline void RunReadyDw1Tile();
-    __aicore__ inline void WaitDw2InputsWithDw1(uint32_t e);
+    __aicore__ inline void WaitDw2InputsWithDw1(uint32_t e, uint32_t currentOrd = 0U, bool borrowDw2 = false);
     __aicore__ inline uint32_t WeightBytes() const
     {
         return a.topkWeightType ? 4U : 2U;
@@ -151,14 +151,16 @@ private:
     {
         return GetBlockNum() * 2;
     }
-    __aicore__ inline bool WaitDzAtCube(uint32_t expert) const
-    {
-        return expert == 0U;
-    }
 #ifdef DEEPEP_MEGAMOE_UDMA
+    __aicore__ inline bool ShiftsBackwardFromQp0() const
+    {
+        return (a.ranksPerNode == 0U || a.world <= a.ranksPerNode) && !a.dispatchQpPlan;
+    }
     __aicore__ inline uint32_t BackwardUdmaQueue() const
     {
-        return MegaMoeImpl::TrainingUdmaQueueForOwner(VCore() / 2, a.rank, a.world, a.ranksPerNode, GetBlockNum());
+        const uint32_t base =
+            MegaMoeImpl::TrainingUdmaQueueForOwner(VCore() / 2, a.rank, a.world, a.ranksPerNode, GetBlockNum());
+        return ShiftsBackwardFromQp0() ? (8U + base) : base;
     }
 #endif
     __aicore__ inline bool OwnsDxCombine() const
@@ -185,9 +187,9 @@ private:
     }
     uint32_t cachedOffsets_[kMaxCachedExperts + 1]{};
     uint32_t cachedPadBegins_[kMaxCachedExperts + 1]{};
+    uint32_t execOrder_[kMaxCachedExperts]{};
+    uint32_t execRank_[kMaxCachedExperts]{};
     bool hasCachedOffsets_ = false;
-    uint32_t hotExpert_ = UINT32_MAX;
-    uint32_t freeDxTiles_ = 0;
     __aicore__ inline void InitExpertOffsetCache()
     {
         if (a.experts <= kMaxCachedExperts) {
@@ -212,23 +214,34 @@ private:
                 }
                 cachedPadBegins_[a.experts] += extra;
             }
-            hasCachedOffsets_ = true;
-            if (a.saveMode == kSaveMxFp8 && !a.dispatchBf16 && a.experts > 1U) {
-                // Select at most one expert. Preserve the majority trigger for
-                // small expert counts, otherwise require >2x the local mean.
-                const uint32_t divisor = a.experts > 4U ? a.experts : 4U;
-                uint32_t maxRows = uint32_t(2ULL * cachedOffsets_[a.experts] / divisor);
-                for (uint32_t e = 0; e < a.experts; ++e) {
-                    const uint32_t m = cachedOffsets_[e + 1U] - cachedOffsets_[e];
-                    if (m <= maxRows) continue;
-                    maxRows = m;
-                    // In this expert's 2*M*H bytes, MX dY and scales occupy 33*M*H/32.
-                    // Keep the largest disjoint prefix of complete BF16 dX blocks.
-                    freeDxTiles_ = uint32_t(uint64_t(m) * 31U / (64U * 256U));
-                    if (freeDxTiles_) hotExpert_ = e;
+            // L88 (Full-LPT descending): Stable descending insertion sort by Rows(e).
+            // Strictly 0-diff bit-exact (experts have disjoint output rows & weight gradients).
+            // On all balanced shapes (equal Rows(e)), execOrder_[i] == i with zero overhead.
+            for (uint32_t i = 0; i < a.experts; ++i) execOrder_[i] = i;
+            for (uint32_t i = 1; i < a.experts; ++i) {
+                const uint32_t key = execOrder_[i];
+                const uint32_t keyRows = cachedOffsets_[key + 1] - cachedOffsets_[key];
+                uint32_t j = i;
+                while (j > 0) {
+                    const uint32_t prev = execOrder_[j - 1];
+                    const uint32_t prevRows = cachedOffsets_[prev + 1] - cachedOffsets_[prev];
+                    if (prevRows >= keyRows) break;
+                    execOrder_[j] = prev;
+                    --j;
                 }
+                execOrder_[j] = key;
             }
+            for (uint32_t i = 0; i < a.experts; ++i) execRank_[execOrder_[i]] = i;
+            hasCachedOffsets_ = true;
         }
+    }
+    __aicore__ inline uint32_t ExecExpert(uint32_t ord) const
+    {
+        return hasCachedOffsets_ ? execOrder_[ord] : ord;
+    }
+    __aicore__ inline uint32_t ExecOrd(uint32_t e) const
+    {
+        return hasCachedOffsets_ ? execRank_[e] : e;
     }
     __aicore__ inline uint32_t Begin(uint32_t e) const
     {
@@ -244,8 +257,7 @@ private:
     }
     __aicore__ inline uint64_t DqData(uint32_t e) const
     {
-        const uint32_t skip = e == hotExpert_ ? freeDxTiles_ * 256U : 0U;
-        return a.packedY + (uint64_t(Begin(e)) + skip) * a.hidden * 2U;
+        return a.packedY + uint64_t(Begin(e)) * a.hidden * 2U;
     }
     __aicore__ inline uint64_t DqScale(uint32_t e) const
     {
@@ -302,6 +314,7 @@ private:
     __aicore__ inline void ComputeSharedDhp();
     __aicore__ inline void ComputeStreamedSharedGradients(KernelGemm* sharedGemm);
     __aicore__ inline void PrepareSharedGradientInputs();
+    __aicore__ inline void FinishDeferredSharedTokenQuant(bool allVcores = false);
     __aicore__ inline void DispatchDy(uint32_t e, uint32_t first, uint32_t rows, uint32_t& ping, bool remote);
     __aicore__ inline uint32_t SourceRow(uint32_t e, uint32_t source) const;
     __aicore__ inline void Combine(bool backward);
@@ -318,23 +331,23 @@ private:
     __aicore__ inline void RequantizeToken(uint64_t input, uint64_t inputScale, uint64_t output, uint64_t outputScale,
                                            uint32_t width, uint32_t worker, uint32_t workers,
                                            uint32_t expert = 0xffffffffU, bool gradient = false, bool waitReplay = false);
-    __aicore__ inline void PrepareXExpert(uint32_t e, bool forward);
+    __aicore__ inline void PrepareXExpert(uint32_t e, bool forward, bool allVcores = false);
     __aicore__ inline void TokenQuantTile(uint64_t source, uint64_t q, uint64_t scale, uint32_t width, uint32_t e,
                                           uint32_t row, uint32_t col, uint32_t rows, uint32_t cols);
     __aicore__ inline void TokenQuantUb(LocalTensor<bfloat16_t> source, uint32_t stride, uint64_t q, uint64_t scale,
                                         uint32_t width, uint32_t e, uint32_t row, uint32_t col, uint32_t rows,
                                         uint32_t cols);
 #ifdef DEEPEP_MEGAMOE_UDMA
-    struct DxPutWindow {
-        int32_t peer = -1;
-        uint32_t rows = 0;
+    // L84: Multi-peer deferred UDMA PUT window (up to Q_put=32 WQEs on EP>=16 or small-H EP=8, Q_put=8 otherwise).
+    // packedY retains all tiles until RankFence(1), so PUTs can stay in flight across up to 128 peers.
+    uint64_t pendingDxMask_[2]{0ULL, 0ULL};
+    uint32_t pendingDxWqeCount_ = 0U;
+    int32_t pendingDxPeer_ = -1;
 #ifdef DEEPEP_MEGAMOE_TIMER
-        uint32_t expert = 0, row = 0;
+    uint32_t pendingDxExpert_ = 0U;
+    uint32_t pendingDxRow_ = 0U;
+    uint32_t pendingDxRows_ = 0U;
 #endif
-    };
-    static constexpr uint32_t kDxWindowPeers = 4;
-    DxPutWindow pendingDx_[kDxWindowPeers];
-    __aicore__ inline void RetireDxWindow(DxPutWindow& window);
     __aicore__ inline void RetireDxPutForPeer(uint32_t peer);
     __aicore__ inline void RetireDxPut();
 #endif
@@ -363,6 +376,7 @@ private:
     }
     __aicore__ inline uint64_t FlagAddress(uint32_t section, uint32_t e, uint32_t worker) const;
     __aicore__ inline void PublishFlag(uint32_t section, uint32_t e, uint32_t worker, uint32_t value);
+    __aicore__ inline void PublishAtomicFlag(uint32_t section, uint32_t e, uint32_t slot = 0);
     __aicore__ inline void WaitFlagValue(uint32_t section, uint32_t e, uint32_t worker, uint32_t value);
     __aicore__ inline void WaitWorkers(uint32_t section, uint32_t e, uint32_t count, uint32_t value = 1);
 
@@ -382,7 +396,10 @@ private:
                                                uint32_t columns);
     __aicore__ inline void RecomputeGateUp(bool waitForReplay);
     __aicore__ inline void ComputeOutputTiles(bool backward);
-    __aicore__ inline void ComputeOutputExpert(bool backward, uint32_t e);
+    __aicore__ inline void ComputeOutputExpert(bool backward, uint32_t e, bool skipDzWait = false,
+                                               PendingDxRetire* carry = nullptr,
+                                               const Gemm::Params* nextP = nullptr, uint32_t nextFirst = 0U,
+                                               bool nextWeightOrder = true);
     uint32_t dw2Donor_ = 0;
     uint32_t dw2Job_ = 0;
     uint32_t dw2Producers_ = 0;
@@ -391,15 +408,11 @@ private:
     __aicore__ inline void WaitDhpInput(uint32_t e, uint32_t row, uint32_t rows);
     __aicore__ inline void ComputeEarlyDw2();
     __aicore__ inline void PrepareDExpert(uint32_t e);
-    struct DpDuringDxDrain {
-        uint32_t nextRow = 0U;
-        uint32_t rows = 0U;
-        uint32_t readyProducers = 0U;
-        uint32_t lastExpert = 0U;
-    };
-    __aicore__ inline bool SendNextDxRowGroup(uint32_t& expert, uint32_t& sequence, bool wait,
-                                              DpDuringDxDrain* dp = nullptr);
+    __aicore__ inline bool SendNextDxRowGroup(uint32_t& expertOrd, uint32_t& sequence, bool wait);
     __aicore__ inline void ComputeDBTiles();
+    __aicore__ inline bool UsesSmallBatchTilePool() const;
+    __aicore__ inline bool SplitSharedDhp() const;
+    __aicore__ inline uint32_t DzDoneTarget(uint32_t e) const;
     __aicore__ inline void ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
                                                 bool replayPerExpert);
     __aicore__ inline void ComputeWgrad();
@@ -641,6 +654,7 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
     };
     if (expert < a.experts) {
         const uint32_t base = Begin(expert);
+        const uint32_t expertOrd = ExecOrd(expert);
         ForEachExpertPeerRange(expert, worker, workers, [&](uint32_t source, uint32_t first, uint32_t end) __aicore__ {
 #ifdef DEEPEP_MEGAMOE_UDMA
             if (wideRemote && !a.dispatchBf16 && source != a.rank &&
@@ -696,12 +710,12 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
                         initial->end = row + count;
                         initial->pending = true;
                         initial->more = initial->end < end;
-                        if (sendExpert && *sendExpert < expert && OwnsDxCombine())
+                        if (sendExpert && *sendExpert < expertOrd && OwnsDxCombine())
                             ++initial->deferredDxChecks;
                         return;
                     }
                     PublishReplayRows(expert, row, count);
-                    if (sendExpert && *sendExpert < expert && OwnsDxCombine())
+                    if (sendExpert && *sendExpert < expertOrd && OwnsDxCombine())
                         SendNextDxRowGroup(*sendExpert, *sendSeq, false);
                 }
                 return;
@@ -711,7 +725,7 @@ __aicore__ inline void FusedTrain::ReplaySourceRows(uint32_t worker, uint32_t wo
             if (!Prefetch && initial && source == a.rank) return;
             for (uint32_t row = first; row < end; row += batchRows) {
                 copyBatch(base + row, end - row < batchRows ? end - row : batchRows);
-                if (sendExpert && *sendExpert < expert && OwnsDxCombine()) {
+                if (sendExpert && *sendExpert < expertOrd && OwnsDxCombine()) {
                     if (Prefetch && initial->pending)
                         ++initial->deferredDxChecks;
                     else

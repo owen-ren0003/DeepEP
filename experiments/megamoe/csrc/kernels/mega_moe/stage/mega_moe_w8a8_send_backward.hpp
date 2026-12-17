@@ -5,34 +5,51 @@
 #pragma once
 
 #ifdef DEEPEP_MEGAMOE_UDMA
-__aicore__ inline void FusedTrain::RetireDxWindow(DxPutWindow& window)
+__aicore__ inline void FusedTrain::RetireDxPutForPeer(uint32_t peer)
 {
-    if (window.peer < 0) return;
+    if (!pendingDxWqeCount_) return;
+    if (peer < 128U) {
+        const uint64_t bit = 1ULL << (peer & 63U);
+        if ((pendingDxMask_[peer >> 6] & bit) == 0ULL) return;
 #ifdef DEEPEP_MEGAMOE_TIMER
-    MegaMoeTrainTimerPassiveScope retire(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE_WAIT, window.expert,
-                                         window.row, window.rows, UINT32_MAX, 256, 256, 0, 0, 0x4231,
-                                         window.peer);
+        MegaMoeTrainTimerPassiveScope retire(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE_WAIT, pendingDxExpert_,
+                                             pendingDxRow_, pendingDxRows_, UINT32_MAX, 256, 256, 0, 0, 0x4231,
+                                             static_cast<int32_t>(peer));
 #endif
-    aclshmemx_udma_qp_quiet(window.peer, BackwardUdmaQueue());
-    window.peer = -1;
-    window.rows = 0;
+        aclshmemx_udma_qp_quiet(static_cast<int>(peer), BackwardUdmaQueue());
+        pendingDxMask_[peer >> 6] &= ~bit;
+        if (pendingDxMask_[0] == 0ULL && pendingDxMask_[1] == 0ULL && pendingDxPeer_ < 128) {
+            pendingDxPeer_ = -1;
+            pendingDxWqeCount_ = 0U;
+        }
+    } else if (pendingDxPeer_ == static_cast<int32_t>(peer)) {
+        RetireDxPut();
+    }
 }
 
 __aicore__ inline void FusedTrain::RetireDxPut()
 {
-    const uint32_t peers = MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages) ? kDxWindowPeers : 1U;
-    for (uint32_t i = 0; i < peers; ++i) RetireDxWindow(pendingDx_[i]);
-}
-
-__aicore__ inline void FusedTrain::RetireDxPutForPeer(uint32_t peer)
-{
-    if (!MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages)) {
-        RetireDxPut();
-        return;
-    }
-    for (auto& window : pendingDx_) {
-        if (window.peer == static_cast<int32_t>(peer)) RetireDxWindow(window);
-    }
+    if (!pendingDxWqeCount_) return;
+#ifdef DEEPEP_MEGAMOE_TIMER
+    MegaMoeTrainTimerPassiveScope retire(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE_WAIT, pendingDxExpert_,
+                                         pendingDxRow_, pendingDxRows_, UINT32_MAX, 256, 256, 0, 0, 0x4231,
+                                         pendingDxPeer_);
+#endif
+    const uint32_t qp = BackwardUdmaQueue();
+    const auto flushWord = [&](uint32_t word) __aicore__ {
+        uint64_t mask = pendingDxMask_[word];
+        while (mask != 0ULL) {
+            const uint32_t peer = word * 64U + static_cast<uint32_t>(__builtin_ctzll(mask));
+            aclshmemx_udma_qp_quiet(static_cast<int>(peer), qp);
+            mask &= (mask - 1ULL);
+        }
+        pendingDxMask_[word] = 0ULL;
+    };
+    flushWord(0U);
+    if (a.world > 64U) flushWord(1U);
+    if (pendingDxPeer_ >= 128) aclshmemx_udma_qp_quiet(pendingDxPeer_, qp);
+    pendingDxPeer_ = -1;
+    pendingDxWqeCount_ = 0U;
 }
 #endif
 
@@ -69,23 +86,21 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
             const uint32_t span = end - first;
 #ifdef DEEPEP_MEGAMOE_UDMA
             if (target != a.rank && (a.udmaStages & MegaMoeTransport::BackwardCombine)) {
-                const bool tuneWindow = MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages);
-                const uint32_t peers = tuneWindow ? kDxWindowPeers : 1U;
-                uint32_t slot = 0;
-                if (tuneWindow) {
-                    uint32_t free = peers;
-                    while (slot < peers && pendingDx_[slot].peer != static_cast<int32_t>(target)) {
-                        if (pendingDx_[slot].peer < 0 && free == peers) free = slot;
-                        ++slot;
-                    }
-                    if (slot == peers) slot = free;
-                    if (slot == peers) {
-                        RetireDxPut();
-                        slot = 0;
-                    }
+                // L84 (Little's Law BDP): W_in = S_wqe * Q_put. Inter-node/cross-cabinet UB (EP>=16)
+                // requires Q_put=32 for all H; intra-node EP=8 HCCS needs Q_put=32 when S_wqe<=10 KB
+                // (H<=5120, e.g. P2 Small H=3584, 200B H=5120) while H>5120 already saturates ~112 KB
+                // intra-node BDP at Q_put=8 (keeping EP=8 1T B7 100% untouched).
+                // Under DEEPEP_MEGAMOE_CONCURRENT_COMM=1 or small batches (tokens<=512), cap qPutCap strictly to 8U.
+                const bool paceComm = MegaMoeTransport::UseConcurrentCommPacing(a.udmaStages) || (a.tokens <= 512U);
+                const uint32_t qPutCap =
+                    (!paceComm &&
+                     (a.world >= 16U || (a.world >= 8U && a.hidden <= 5120U) ||
+                      (a.hidden <= 4096U && MegaMoeTransport::UseW8A8UdmaTuning(a.udmaStages))))
+                        ? 32U
+                        : 8U;
+                if (pendingDxWqeCount_ && (pendingDxWqeCount_ + span > qPutCap || target >= 128U || pendingDxPeer_ >= 128)) {
+                    RetireDxPut();
                 }
-                auto& window = pendingDx_[slot];
-                if (!tuneWindow || window.rows + span > 32U) RetireDxWindow(window);
                 LocalTensor<uint8_t> wqe{TPosition::VECIN, 136 * 1024, 8 * 64};
                 MegaMoeTrainTimerPassiveScope submit(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert, row + gFirst,
                                                      span, UINT32_MAX, 256, 256, 0, 0, 0x4230, target);
@@ -93,14 +108,16 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                                                    rowBytes, target, BackwardUdmaQueue(),
                                                    reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
                                                    [&](uint32_t i) __aicore__ { return dstSlot(first + i); });
-#ifdef DEEPEP_MEGAMOE_TIMER
-                if (window.rows == 0) {
-                    window.expert = expert;
-                    window.row = row + gFirst;
+                if (target < 128U) {
+                    pendingDxMask_[target >> 6] |= (1ULL << (target & 63U));
                 }
+                pendingDxPeer_ = static_cast<int32_t>(target);
+                pendingDxWqeCount_ += span;
+#ifdef DEEPEP_MEGAMOE_TIMER
+                pendingDxExpert_ = expert;
+                pendingDxRow_ = row + gFirst;
+                pendingDxRows_ = span;
 #endif
-                window.peer = static_cast<int32_t>(target);
-                window.rows += span;
             } else
 #endif
             {

@@ -26,6 +26,7 @@ PYBIND11_MODULE(_C, module)
     module.attr("w8a8_default_udma_stages") = MegaMoeTransport::kW8A8Default;
 #ifdef DEEPEP_MEGAMOE_UDMA
     module.def("training_udma_qps", [] { return deepep::megamoe::GetPlatformInfo().aic; });
+    module.def("training_udma_qps_single_node", [] { return deepep::megamoe::GetPlatformInfo().aic + 8U; });
 #endif
     using deepep::megamoe::Plan;
     module.attr("small_batch_max_tokens") = MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS;

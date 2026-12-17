@@ -409,3 +409,30 @@ def test_bf16_training_release_defaults(backend, monkeypatch, override, mask, to
         assert runtime.call_args.kwargs["udma_qps"] == 32
     finally:
         buffer.destroy()
+
+
+@pytest.mark.parametrize(
+    "world,ranks_per_node,expected_qps",
+    [(2, 2, 40), (4, 4, 40), (8, 8, 40), (8, 0, 40), (16, 8, 32), (64, 8, 32)],
+)
+def test_w8a8_single_node_vs_multinode_udma_qps(backend, monkeypatch, world, ranks_per_node, expected_qps):
+    def gather(output, value, **kwargs):
+        output[:] = [value] * world
+
+    backend.dist.get_world_size = lambda _: world
+    backend.dist.all_gather_object = gather
+    backend.ext.w8a8_training_buffer_size = Mock(return_value=2 << 20)
+    backend.ext.w8a8_backward_buffer_size = Mock(return_value=2 << 20)
+    backend.ext.w8a8_default_udma_stages = 31
+    backend.ext.training_udma_qps = Mock(return_value=32)
+    backend.ext.training_udma_qps_single_node = Mock(return_value=40)
+    runtime = Mock(side_effect=api._MegaRuntime)
+    monkeypatch.setattr(api, "_MegaRuntime", runtime)
+    buffer = api.SymmBuffer(
+        backend.buffer.group, world * 2, 17, 2, 1024, 256,
+        mma_type="fp8xfp8", need_grad=True, ranks_per_node=ranks_per_node, save_dispatched_x=False,
+    )
+    try:
+        assert runtime.call_args.kwargs["udma_qps"] == expected_qps
+    finally:
+        buffer.destroy()

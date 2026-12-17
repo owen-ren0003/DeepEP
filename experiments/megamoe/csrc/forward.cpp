@@ -17,6 +17,7 @@
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
+#include "csrc/kernels/common/mega_moe_wave_math.hpp"
 #include "kernels/mega_moe/common/mega_moe_peermem.hpp"
 #include "kernels/mega_moe/timer/ascend_timer.hpp"
 #include "kernels/mega_moe/quantized/mega_moe_optimized_launch.hpp"
@@ -31,7 +32,14 @@ static torch::Tensor AllocateW8ForwardStaging(const MegaMoeTilingData& t, const 
 #ifdef DEEPEP_MEGAMOE_UDMA
     if (t.udmaStages & MegaMoeTransport::ForwardDispatch) {
         const int64_t wire = AlignUp(int64_t{2} * t.h, int64_t{512}) + AlignUp(int64_t{4} * t.topK, int64_t{512}) + 512;
-        dispatchScratch = int64_t{t.aicNum} * t.dispatchBufferConfig.bufferCount * wire;
+        // L84 + L96: Double Forward Dispatch UDMA GET staging (Q_get: 12 -> 24) on multi-node EP>=16
+        // AND small-H EP=8 (H<=5120, e.g. P2 Small H=3584, 200B H=5120) for large batches (bs>512)
+        // so small-row GETs saturate BDP, while keeping EP=8 H>5120 (1T B7), bs<=512, and EP<8 unchanged.
+        // Disable widened staging under DEEPEP_MEGAMOE_CONCURRENT_COMM=1.
+        const bool paceComm = MegaMoeTransport::UseConcurrentCommPacing(t.runtimeFlags);
+        const int64_t stagingScale =
+            (!paceComm && t.bs > 512U && (t.epWorldSize >= 16U || (t.epWorldSize >= 8U && t.h <= 5120U))) ? 2 : 1;
+        dispatchScratch = int64_t{t.aicNum} * t.dispatchBufferConfig.bufferCount * stagingScale * wire;
         if (MegaMoeTransport::UseTunedDispatchWindow(t)) {
             const int64_t recordBytes = t.bf16Dispatch
                 ? MegaMoeImpl::Bf16DispatchLayout(t.h, t.topK).wireBytes
@@ -353,6 +361,15 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         torch::Tensor{}};
     auto tiling = tiling_;
     tiling.udmaStages = W8A8TrainingTransport(udma_stages);
+    tiling.runtimeFlags = W8A8RuntimeContentionFlags(tiling.epWorldSize);
+    const uint8_t base_scratch_slots = tiling.scratchWaveSlots;
+    if (ApplyW8A8L60WavePolicy(tiling) && tiling.scratchWaveSlots != 0U) {
+        const uint32_t wave_rows = tiling.mGroupsPerWave * MegaMoeImpl::L1_TILE_M_256;
+        tiling.scratchWaveSlots =
+            MegaMoeImpl::WaveScratchRows(tiling.maxOutputSize, wave_rows) < tiling.maxOutputSize
+                ? MegaMoeImpl::kWaveScratchSlots
+                : 0U;
+    }
     tiling.bf16RouteWeight = !fp32_topk;
     tiling.saveClipMasks = limit > 0;
     tiling.clampLimit = limit > 0 ? static_cast<float>(limit) : std::numeric_limits<float>::max();
@@ -374,7 +391,11 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         TORCH_CHECK(fits_bf16_dispatch_, "Insufficient symmetric window for saved BF16 Dispatch");
         ConfigureSavedBf16Dispatch(tiling, platform_.ub);
     }
-    if (local.args.f) ConfigureSharedWaveRouting(tiling, platform_.ub);
+    if (local.args.f) {
+        ConfigureSharedWaveRouting(tiling, platform_.ub);
+    } else if (tiling.scratchWaveSlots != base_scratch_slots) {
+        ConfigureW8A8SendMask(tiling, platform_.ub);
+    }
     ConfigureW8A8Dispatch(tiling);
     if (capture_timer) {
         const int64_t sharedElements = local.args.f ? m * local.args.f : 0;

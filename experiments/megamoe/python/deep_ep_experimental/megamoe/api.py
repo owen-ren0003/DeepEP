@@ -367,6 +367,13 @@ class SymmBuffer:
             from ._dispatch_qp_routes import DispatchQpRouteLog
 
             route_log = DispatchQpRouteLog()
+        single_node_w8a8 = w8a8_training and (ranks_per_node == 0 or size <= ranks_per_node)
+        if udma_stages:
+            sn_fn = getattr(ext, "training_udma_qps_single_node", None) if single_node_w8a8 else None
+            sn_qps = sn_fn() if callable(sn_fn) else None
+            udma_qps = sn_qps if isinstance(sn_qps, int) and not isinstance(sn_qps, bool) else ext.training_udma_qps()
+        else:
+            udma_qps = 0
         self._runtime = _MegaRuntime(
             group,
             capacity,
@@ -374,7 +381,7 @@ class SymmBuffer:
             bf16=bf16,
             bf16_training=bf16_training,
             w8a8_training=w8a8_training,
-            udma_qps=ext.training_udma_qps() if udma_stages else 0,
+            udma_qps=udma_qps,
             debug_collectives=debug_collectives,
         )
         if route_log is not None:

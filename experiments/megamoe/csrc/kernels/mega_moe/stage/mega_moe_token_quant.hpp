@@ -147,6 +147,7 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
     }
     srcGlobalTensor.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.aGmAddr) +
                                     static_cast<uint64_t>(tokenRange.start) * hiddenDim);
+    srcGlobalTensor.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     const bool rawDispatch = TopkWeightsPrefetch && params.tilingData->bf16Dispatch;
     const uint32_t wireBytes =
         rawDispatch ? Bf16DispatchLayout(hiddenDim, common.topK).wireBytes : config.quantTokenScaleAlignBytes;
@@ -160,22 +161,27 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
         scratch.mxTempTensor[Ops::Base::CeilAlign(config.quantScaleNumAlignPerToken, static_cast<uint32_t>(ALIGN_32))]
             .GetPhyAddr());
     // Fast 3-stage software pipeline (MTE2[i+1] || PIPE_V[i] || MTE3[i-1]) for MXFP8 token quantization!
-    // Uses upper unused half of 2 KiB mxTempTensor [512..576) uint16_t for double-buffered bf16 topk weights.
+    // Uses upper unused half of 2 KiB mxTempTensor [512..1024) uint16_t for topk weights (bf16 or fp32).
     const uint32_t scaleAlign = Ops::Base::CeilAlign(config.quantScaleNumAlignPerToken, static_cast<uint32_t>(ALIGN_32));
     if constexpr (QuantMode != E2M1_QUANT &&
-                  (!TopkWeightsPrefetch || Std::IsSame<TopkWeightsType, bfloat16_t>::value)) {
-        if (!rawDispatch && scaleAlign <= 256U && common.topK <= 32U) {
+                  (!TopkWeightsPrefetch || Std::IsSame<TopkWeightsType, bfloat16_t>::value ||
+                   Std::IsSame<TopkWeightsType, float>::value)) {
+        constexpr bool kFp32Probs = Std::IsSame<TopkWeightsType, float>::value;
+        const uint32_t maxTopK = kFp32Probs ? 16U : 32U;
+        if (!rawDispatch && scaleAlign <= 256U && common.topK <= maxTopK) {
             const uint32_t weightOffsetInUb = config.quantTokenAlignBytes + config.quantScaleAlignBytes;
             const uint32_t scales = hiddenDim / 32U;
-            GlobalTensor<bfloat16_t> probsGm;
-            const bool coalescedProbs =
-                TopkWeightsPrefetch && (common.topK == 8U) && (tokenRange.count * common.topK <= 512U);
+            GlobalTensor<TopkWeightsType> probsGm;
+            const uint32_t maxCoalescedElems = kFp32Probs ? 256U : 512U;
+            const bool coalescedProbs = TopkWeightsPrefetch && (common.topK == 8U) && (tokenRange.count >= 16U) &&
+                                        (tokenRange.count * common.topK <= maxCoalescedElems);
             if constexpr (TopkWeightsPrefetch) {
-                probsGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.probsGmAddr));
+                probsGm.SetGlobalBuffer(reinterpret_cast<__gm__ TopkWeightsType*>(params.probsGmAddr));
                 if (coalescedProbs) {
-                    auto wAll = scratch.mxTempTensor[512U].template ReinterpretCast<bfloat16_t>();
+                    auto wAll = scratch.mxTempTensor[512U].template ReinterpretCast<TopkWeightsType>();
                     DataCopyPad(wAll, probsGm[static_cast<uint64_t>(tokenRange.start) * common.topK],
-                                {1U, static_cast<uint32_t>(tokenRange.count * common.topK * sizeof(bfloat16_t)), 0U, 0U, 0U},
+                                {1U, static_cast<uint32_t>(tokenRange.count * common.topK * sizeof(TopkWeightsType)),
+                                 0U, 0U, 0U},
                                 {false, 0U, 0U, 0U});
                     SyncFuncStatic<AscendC::HardEvent::MTE2_V, SYNC_EVENT_ID5>();
                 }
@@ -193,9 +199,9 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
                             xCopyInPadParams);
                 if constexpr (TopkWeightsPrefetch) {
                     if (!coalescedProbs) {
-                        auto wBuf = scratch.mxTempTensor[512U + slot * 32U].template ReinterpretCast<bfloat16_t>();
+                        auto wBuf = scratch.mxTempTensor[512U + slot * 32U].template ReinterpretCast<TopkWeightsType>();
                         DataCopyPad(wBuf, probsGm[static_cast<uint64_t>(tokenRange.start + idx) * common.topK],
-                                    {1U, static_cast<uint32_t>(common.topK * sizeof(bfloat16_t)), 0U, 0U, 0U},
+                                    {1U, static_cast<uint32_t>(common.topK * sizeof(TopkWeightsType)), 0U, 0U, 0U},
                                     {false, 0U, 0U, 0U});
                     }
                 }
@@ -214,24 +220,34 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
                 WaitFlag<AscendC::HardEvent::MTE2_V>(evIn);
                 WaitFlag<AscendC::HardEvent::MTE3_V>(evOut);
                 if constexpr (TopkWeightsPrefetch) {
-                    LocalTensor<float> weightFp32Ub = xOutTensor[weightOffsetInUb].template ReinterpretCast<float>();
-                    if (coalescedProbs) {
-                        if ((index & 1U) == 0U) {
-                            auto wBuf = scratch.mxTempTensor[512U + index * 8U].template ReinterpretCast<bfloat16_t>();
-                            Cast(weightFp32Ub, wBuf, AscendC::RoundMode::CAST_NONE, 8U);
-                        } else {
-                            // Align 16-element BF16 pair at 32B boundary, cast to scratch [0..32) float, copy upper 8.
-                            auto wPair = scratch.mxTempTensor[512U + (index - 1U) * 8U].template ReinterpretCast<bfloat16_t>();
-                            auto tmpFp32 = scratch.mxTempTensor[0U].template ReinterpretCast<float>();
-                            Cast(tmpFp32, wPair, AscendC::RoundMode::CAST_NONE, 16U);
-                            PipeBarrier<PIPE_V>();
-                            Adds(weightFp32Ub, tmpFp32[8U], 0.0f, 8U);
-                        }
+                    if constexpr (kFp32Probs) {
+                        const uint32_t copyWords = Ops::Base::CeilAlign(common.topK, 8U);
+                        auto dstU32 = xOutTensor[weightOffsetInUb].template ReinterpretCast<uint32_t>();
+                        auto srcU32 = coalescedProbs
+                                          ? scratch.mxTempTensor[512U + index * 16U].template ReinterpretCast<uint32_t>()
+                                          : scratch.mxTempTensor[512U + slot * 32U].template ReinterpretCast<uint32_t>();
+                        DataCopy(dstU32, srcU32, copyWords);
                     } else {
-                        auto wBuf = scratch.mxTempTensor[512U + slot * 32U].template ReinterpretCast<bfloat16_t>();
-                        Cast(weightFp32Ub, wBuf, AscendC::RoundMode::CAST_NONE, common.topK);
+                        LocalTensor<float> weightFp32Ub = xOutTensor[weightOffsetInUb].template ReinterpretCast<float>();
+                        if (coalescedProbs) {
+                            if ((index & 1U) == 0U) {
+                                auto wBuf = scratch.mxTempTensor[512U + index * 8U].template ReinterpretCast<bfloat16_t>();
+                                Cast(weightFp32Ub, wBuf, AscendC::RoundMode::CAST_NONE, 8U);
+                            } else {
+                                // Align 16-element BF16 pair at 32B boundary, cast to scratch [0..32) float, copy upper 8.
+                                auto wPair =
+                                    scratch.mxTempTensor[512U + (index - 1U) * 8U].template ReinterpretCast<bfloat16_t>();
+                                auto tmpFp32 = scratch.mxTempTensor[0U].template ReinterpretCast<float>();
+                                Cast(tmpFp32, wPair, AscendC::RoundMode::CAST_NONE, 16U);
+                                PipeBarrier<PIPE_V>();
+                                Adds(weightFp32Ub, tmpFp32[8U], 0.0f, 8U);
+                            }
+                        } else {
+                            auto wBuf = scratch.mxTempTensor[512U + slot * 32U].template ReinterpretCast<bfloat16_t>();
+                            Cast(weightFp32Ub, wBuf, AscendC::RoundMode::CAST_NONE, common.topK);
+                        }
+                        PipeBarrier<PIPE_V>();
                     }
-                    PipeBarrier<PIPE_V>();
                 }
                 __ubuf__ bfloat16_t* srcAddr = (__ubuf__ bfloat16_t*)xInTensor.GetPhyAddr();
                 __ubuf__ int8_t* outDataAddr = (__ubuf__ int8_t*)xOutTensor.GetPhyAddr();

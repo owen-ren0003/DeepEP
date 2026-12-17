@@ -114,10 +114,25 @@ __aicore__ inline TokenDispatchConfig CreateTokenDispatchConfig(const Params& pa
 #ifdef DEEPEP_MEGAMOE_UDMA
             // Host staging includes a BF16 row and two 512-byte metadata/alignment regions.
             // A second quantized packet fits only if both packets stay inside that allocation.
-            .receiveRows = MegaMoeTransport::UseTunedDispatchWindow(*params.tilingData)
-                               ? MegaMoeTransport::TunedDispatchWindowRows(*params.tilingData)
-                               : params.tilingData->dispatchBufferConfig.bufferCount *
-                                     (wire <= params.tilingData->h + 512U ? 2U : 1U),
+            // L84 + L96: Double receiveRows on EP>=16 and small-H EP=8 (H<=5120) when bs>512 to match host staging,
+            // while honoring TunedDispatchWindowRows when UseTunedDispatchWindow is enabled.
+            // Disable widened staging under DEEPEP_MEGAMOE_CONCURRENT_COMM=1 or small batches (bs<=512).
+            .receiveRows = [&]() __aicore__ -> uint32_t {
+                const bool paceComm = MegaMoeTransport::UseConcurrentCommPacing(params.tilingData->runtimeFlags);
+                const uint32_t scaledRows =
+                    params.tilingData->dispatchBufferConfig.bufferCount *
+                    ((!paceComm && params.tilingData->bs > 512U &&
+                      (params.tilingData->epWorldSize >= 16U ||
+                       (params.tilingData->epWorldSize >= 8U && params.tilingData->h <= 5120U)))
+                         ? 2U
+                         : 1U) *
+                    (wire <= params.tilingData->h + 512U ? 2U : 1U);
+                if (MegaMoeTransport::UseTunedDispatchWindow(*params.tilingData)) {
+                    const uint32_t tunedRows = MegaMoeTransport::TunedDispatchWindowRows(*params.tilingData);
+                    return scaledRows < tunedRows ? tunedRows : scaledRows;
+                }
+                return scaledRows;
+            }(),
 #endif
             .slotBytes = params.tilingData->bf16Dispatch ? params.tilingData->dispatchBufferConfig.copyBufferBytes
                                                          : quantProcessConfig.quantTokenScaleAlignBytes,
