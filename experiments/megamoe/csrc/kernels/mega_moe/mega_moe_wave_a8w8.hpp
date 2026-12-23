@@ -1706,13 +1706,14 @@ __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const Mo
     const uint32_t h = common.tokenHiddenDim;
     const uint32_t scales = h / 32U;
     const uint32_t probBytes = common.topK * 4U;
+    const uint32_t probPitch = ((probBytes + 31U) / 32U) * 32U;
     const uint32_t scalePitch = config.quantScaleAlignBytes;
     const uint32_t wire = config.quantTokenScaleAlignBytes;
-    // Only full vector rows with complete 32-byte probability blocks. All
-    // other layouts retain QuantizeLocalTokens, including its masked tails.
-    if (!h || h % 256U || scales > 256U || !probBytes || probBytes > 128U || probBytes % 32U ||
+    // Only full vector rows with complete 32-byte or padded probability blocks
+    // (e.g. TopK=6/8). All other layouts retain QuantizeLocalTokens.
+    if (!h || h % 256U || scales > 256U || !probBytes || probPitch > 128U ||
         config.quantTokenAlignBytes != h || config.quantScaleNumAlignPerToken != scales ||
-        scalePitch != ((scales + 31U) / 32U) * 32U || wire != h + scalePitch + probBytes) return false;
+        scalePitch != ((scales + 31U) / 32U) * 32U || wire != h + scalePitch + probPitch) return false;
     constexpr uint32_t packetUbBytes = Catlass::Arch::Ascend950::UB_SIZE < 224U * 1024U
         ? Catlass::Arch::Ascend950::UB_SIZE : 224U * 1024U;
     constexpr uint32_t tempBytes = 2048U;
@@ -1750,9 +1751,18 @@ __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const Mo
         LocalTensor<uint8_t> out(TPosition::VECCALC, outBase + slot * batch * wire, batch * wire);
         auto suffix = out[h + scalePitch].template ReinterpretCast<float>();
         WaitFlag<HardEvent::MTE3_MTE2>(slot ? EVENT_ID3 : EVENT_ID2);
-        DataCopyPad(suffix, probs[row * common.topK],
-                    DataCopyExtParams{uint16_t(n), probBytes, 0U, (wire - probBytes) / 32U, 0U},
-                    DataCopyPadExtParams<float>{false, 0U, 0U, 0U});
+        if (probBytes == probPitch) {
+            DataCopyPad(suffix, probs[row * common.topK],
+                        DataCopyExtParams{uint16_t(n), probBytes, 0U, (wire - probBytes) / 32U, 0U},
+                        DataCopyPadExtParams<float>{false, 0U, 0U, 0U});
+        } else {
+            for (uint32_t i = 0U; i < n; ++i) {
+                DataCopyPad(out[i * wire + h + scalePitch].template ReinterpretCast<float>(),
+                            probs[(row + i) * common.topK],
+                            DataCopyExtParams{1U, probBytes, 0U, 0U, 0U},
+                            DataCopyPadExtParams<float>{false, 0U, 0U, 0U});
+            }
+        }
         SetFlag<HardEvent::MTE2_V>(ev);
     };
     issue(0U, 0U);

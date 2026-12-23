@@ -998,11 +998,30 @@ __aicore__ inline void FusedTrain::PrepareDExpert(uint32_t e)
     PublishFlag(D_WGRAD_READY, e, worker, 1);
 }
 
+// Reserve the trailing ~25% of dW1 rows for dynamic atomic claiming so the
+// static body keeps zero-atomic L2 coherence while faster cores drain tail
+// imbalance and cross-die frequency skew without idle gaps.
+__aicore__ inline uint32_t Dw1DynamicStart(uint32_t experts, uint32_t totalRows,
+                                           const uint32_t* offsets, bool hasOffsets)
+{
+    if (!hasOffsets || experts <= 1U || !totalRows) return experts;
+    uint32_t poolRows = 0U;
+    uint32_t start = experts;
+    for (uint32_t e = experts; e > 0U; --e) {
+        const uint32_t rows = offsets[e] - offsets[e - 1U];
+        poolRows += rows;
+        start = e - 1U;
+        if (poolRows * 4U >= totalRows && experts - start >= 2U) break;
+    }
+    return start == 0U && experts > 1U ? 1U : start;
+}
+
 // Cursor state is private to each Cube. Ready flags are immutable until the
 // invocation drains; remember validated producers rather than rescanning them.
 __aicore__ inline bool FusedTrain::CanRunReadyDw1Tile()
 {
-    while (dw1Expert_ < a.experts) {
+    const uint32_t dynStart = Dw1DynamicStart(a.experts, Total(), cachedOffsets_, hasCachedOffsets_);
+    while (dw1Expert_ < dynStart) {
         const uint32_t rows = Rows(dw1Expert_);
         if (rows) {
             Scheduler scheduler(Catlass::GemmCoord{2 * a.ffn, a.hidden, (rows + 63) / 64 * 64},
@@ -1188,22 +1207,31 @@ __aicore__ inline bool FusedTrain::PaceDxReads(uint32_t routed) const
 __aicore__ inline void FusedTrain::ComputeWgrad()
 {
     bool estimateEnd = CanPaceDxReads();
-    // dX has already waited for every producer's dZ. Drain the remaining
-    // disjoint output tiles in expert order, waiting once for X and once for FIX.
+    const uint32_t dynStart = Dw1DynamicStart(a.experts, Total(), cachedOffsets_, hasCachedOffsets_);
+    // dX has already waited for every producer's dZ. Drain the static prefix
+    // with zero atomics, then claim the trailing experts dynamically across
+    // AICs so faster cores absorb remainder rounds and cross-die skew.
     for (; dw1Expert_ < a.experts; ++dw1Expert_, dw1Job_ = Dw1Start(dw1Expert_)) {
         const uint32_t rows = Rows(dw1Expert_);
         if (!rows) continue;
         const uint32_t k = (rows + 63U) / 64U * 64U;
         Scheduler scheduler(Catlass::GemmCoord{2U * a.ffn, a.hidden, k}, Catlass::MatrixCoord{256U, 256U});
-        if (dw1Job_ >= scheduler.GetCoreLoops()) continue;
+        const uint32_t jobs = scheduler.GetCoreLoops();
+        const bool dynamicExpert = dw1Expert_ >= dynStart;
+        auto* cursor = reinterpret_cast<__gm__ int32_t*>(FlagAddress(WGRAD_READY, dw1Expert_, 1));
+        if (dynamicExpert) {
+            if (ReadGmByPassDCache(cursor) >= static_cast<int32_t>(jobs)) continue;
+        } else if (dw1Job_ >= jobs) {
+            continue;
+        }
         WaitWorkers(WGRAD_READY, dw1Expert_, GetBlockNum());
         const auto params = MakeDw1Params(dw1Expert_, k);
         if (estimateEnd) {
             // Count only unissued tiles on this core. For later experts omit
             // tail rounds and K padding to keep the overlap estimate conservative.
-            const uint32_t jobs = scheduler.GetCoreLoops();
             const uint32_t lanes = GetBlockNum();
-            const uint32_t left = 1U + (jobs - 1U - dw1Job_) / lanes;
+            const uint32_t done = dynamicExpert ? static_cast<uint32_t>(ReadGmByPassDCache(cursor)) : dw1Job_;
+            const uint32_t left = done < jobs ? 1U + (jobs - 1U - done) / lanes : 0U;
             const uint64_t remainingK = uint64_t(left) * k +
                 uint64_t(jobs / lanes) * (Total() - Begin(dw1Expert_ + 1U));
             constexpr uint64_t kPeakFlopsPerNs = 27000U;  // MXFP8 per AIC
@@ -1213,8 +1241,12 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
             estimateEnd = false;
         }
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, dw1Expert_, 0U, 2U * a.ffn);
-        cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad, a.fp32WeightGrad);
-        dw1Job_ = scheduler.GetCoreLoops();
+        if (dynamicExpert) {
+            cubeGemm->RunWeightDynamic(params, cursor, a.transposeWeightGrad, a.fp32WeightGrad);
+        } else {
+            cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad, a.fp32WeightGrad);
+        }
+        dw1Job_ = jobs;
     }
     SetFlag<HardEvent::FIX_S>(7);
     WaitFlag<HardEvent::FIX_S>(7);
@@ -1465,8 +1497,9 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const uint32_t workers = GetBlockNum();
         const uint32_t stride = workers * batch;
         const bool fitsDpBatch = a.ffn % 256U == 0U && a.ffn <= (65536U - 4096U) / (batch * sizeof(float));
-        // At larger EP the dX lane can carry more remote traffic during this interval.
-        const bool canShareDp = a.world == 32U && splitDxAndDp && replayByExpert && a.hidden <= 4096U &&
+        // At multi-node EP the dX lane can share tail dP batches during drain.
+        const bool canShareDp = (a.world == 32U || (a.world >= 16U && a.tokens <= 4096U)) &&
+                                splitDxAndDp && replayByExpert && a.hidden <= 4096U &&
                                 !a.dispatchBf16 && fitsDpBatch;
         const uint32_t total = canShareDp ? Total() : 0U;
         const bool shareDp = canShareDp && total >= 10U * stride;
