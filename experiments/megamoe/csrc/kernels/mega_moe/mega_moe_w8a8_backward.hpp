@@ -354,9 +354,7 @@ private:
     static constexpr uint32_t kDxSlotBytes = 120U * 1024U;
     __aicore__ inline bool CanPaceDxReads() const
     {
-        return a.shared.f && a.shared.mxDy.data && a.fp32WeightGrad &&
-               a.hidden % 256U == 0U &&
-               (uint64_t(a.topk) + 2U) * a.hidden * sizeof(bfloat16_t) <= kDxSlotBytes;
+        return a.shared.f && a.shared.mxDy.data && a.fp32WeightGrad && a.hidden % 256U == 0U;
     }
     __aicore__ inline bool PaceDxReads(uint32_t routed) const;
     __aicore__ DEEPEP_W8A8_STAGE inline void CombinePipelined();

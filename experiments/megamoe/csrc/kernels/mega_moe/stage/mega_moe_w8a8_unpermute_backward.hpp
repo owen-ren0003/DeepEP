@@ -142,7 +142,13 @@ __aicore__ inline void FusedTrain::CombinePipelined()
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
     uint32_t outputSlot = 0;
     const uint64_t peerResultBase = reinterpret_cast<uint64_t>(Peer(a.rank, peer.result));
-    for (uint64_t token = VCore(); token < a.tokens; token += VCores(), outputSlot ^= 1) {
+    // Match the single-slot path: use one AIV per pair and pace GM reads while
+    // paired AICs execute dW1 when there is ample slack.
+    const bool halfAiv = a.shared.f && CanPaceDxReads();
+    const bool paceReads = halfAiv && PaceDxReads(k * h);
+    const uint64_t firstToken = halfAiv ? ((VCore() & 1U) ? a.tokens : VCore() / 2U) : VCore();
+    const uint64_t tokenStride = halfAiv ? GetBlockNum() : VCores();
+    for (uint64_t token = firstToken; token < a.tokens; token += tokenStride, outputSlot ^= 1) {
         LocalTensor<bfloat16_t> result{TPosition::VECOUT, 180224U + outputSlot * 16384U, 8192};
         const auto outId = outputSlot ? EVENT_ID1 : EVENT_ID0;
         if (a.shared.f) {
@@ -171,8 +177,20 @@ __aicore__ inline void FusedTrain::CombinePipelined()
             source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(peerResultBase) + (token * k + kStart) * h);
             source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             WaitFlag<HardEvent::V_MTE2>(id);
-            DataCopyPad(input, source, DataCopyExtParams{1, kTake * h * 2U, 0, 0, 0},
-                        DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+            if (paceReads && kTake >= 2U) {
+                const uint32_t half = kTake / 2U;
+                DataCopyPad(input, source, DataCopyExtParams{1, half * h * 2U, 0, 0, 0},
+                            DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+                SetFlag<HardEvent::MTE2_S>(EVENT_ID6);
+                WaitFlag<HardEvent::MTE2_S>(EVENT_ID6);
+                DataCopyPad(input[half * h], source[half * h], DataCopyExtParams{1, (kTake - half) * h * 2U, 0, 0, 0},
+                            DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+                SetFlag<HardEvent::MTE2_S>(EVENT_ID6);
+                WaitFlag<HardEvent::MTE2_S>(EVENT_ID6);
+            } else {
+                DataCopyPad(input, source, DataCopyExtParams{1, kTake * h * 2U, 0, 0, 0},
+                            DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+            }
             SetFlag<HardEvent::MTE2_V>(id);
         };
         for (uint32_t c = 0; c < (chunks < 2U ? chunks : 2U); ++c) loadChunk(c);

@@ -1673,6 +1673,43 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                     AscendC::AtomicAdd(tokenUnpermuteConfig_.sharedDownReady + pendingGrp * INT_CACHELINE, 1);
                     hasPending = false;
                 };
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+                if (GetBlockNum() > 1U) {
+                    const uint32_t w = GetBlockNum();
+                    const uint32_t dynTiles = total / 4U < 2U * w ? (total < 2U * w ? total : 2U * w) : (total / 4U);
+                    const uint32_t staticTotal = total > dynTiles ? ((total - dynTiles) / w) * w : 0U;
+                    for (uint32_t job = GetBlockIdx(); job < staticTotal; job += w) {
+                        const uint32_t group = job / nTiles;
+                        const uint32_t next = job + w;
+                        gemm.Run(down, job, group, job % nTiles, 0xffffffffU, false, false, true);
+                        if (next < staticTotal) {
+                            gemm.PrefetchNext(down, next, next / nTiles, next % nTiles, false, true, true);
+                        }
+                        retirePending();
+                        fixSlot ^= 1U;
+                        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+                        pendingGrp = group;
+                        hasPending = true;
+                    }
+                    // ActivationDone slot 1 is pre-zeroed before SyncAll and unused by the atomic slot 0 counter.
+                    auto* cursor =
+                        reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::ActivationDone)) + INT_CACHELINE;
+                    uint32_t job = staticTotal + static_cast<uint32_t>(AscendC::AtomicAdd(cursor, int32_t(1)));
+                    while (job < total) {
+                        const uint32_t group = job / nTiles;
+                        gemm.Run(down, job, group, job % nTiles, 0xffffffffU, false, false, true);
+                        const uint32_t next =
+                            staticTotal + static_cast<uint32_t>(AscendC::AtomicAdd(cursor, int32_t(1)));
+                        if (next < total) gemm.PrefetchNext(down, next, next / nTiles, next % nTiles, false, true, true);
+                        retirePending();
+                        fixSlot ^= 1U;
+                        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+                        pendingGrp = group;
+                        hasPending = true;
+                        job = next;
+                    }
+                } else
+#endif
                 for (uint32_t job = GetBlockIdx(); job < total; job += GetBlockNum()) {
                     const uint32_t group = job / nTiles;
                     const uint32_t next = job + GetBlockNum();

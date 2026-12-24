@@ -1208,6 +1208,14 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
 {
     bool estimateEnd = CanPaceDxReads();
     const uint32_t dynStart = Dw1DynamicStart(a.experts, Total(), cachedOffsets_, hasCachedOffsets_);
+    uint32_t lastActiveExpert = a.experts;
+    for (uint32_t e = a.experts; e > 0U; --e) {
+        if (Rows(e - 1U)) {
+            lastActiveExpert = e - 1U;
+            break;
+        }
+    }
+    const bool canSplitFinalDw1 = a.fp32WeightGrad && ((2U * a.ffn | a.hidden) & 255U) == 0U;
     // dX has already waited for every producer's dZ. Drain the static prefix
     // with zero atomics, then claim the trailing experts dynamically across
     // AICs so faster cores absorb remainder rounds and cross-die skew.
@@ -1218,9 +1226,14 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
         Scheduler scheduler(Catlass::GemmCoord{2U * a.ffn, a.hidden, k}, Catlass::MatrixCoord{256U, 256U});
         const uint32_t jobs = scheduler.GetCoreLoops();
         const bool dynamicExpert = dw1Expert_ >= dynStart;
+        const uint32_t splitTail = (dynamicExpert && dw1Expert_ == lastActiveExpert && canSplitFinalDw1 && k <= 4096U)
+                                       ? (jobs < GetBlockNum() / 2U ? jobs : GetBlockNum() / 2U)
+                                       : 0U;
+        const uint32_t firstSplit = splitTail ? jobs - splitTail : 0xffffffffU;
+        const uint32_t totalJobs = jobs + splitTail;
         auto* cursor = reinterpret_cast<__gm__ int32_t*>(FlagAddress(WGRAD_READY, dw1Expert_, 1));
         if (dynamicExpert) {
-            if (ReadGmByPassDCache(cursor) >= static_cast<int32_t>(jobs)) continue;
+            if (ReadGmByPassDCache(cursor) >= static_cast<int32_t>(totalJobs)) continue;
         } else if (dw1Job_ >= jobs) {
             continue;
         }
@@ -1242,7 +1255,7 @@ __aicore__ inline void FusedTrain::ComputeWgrad()
         }
         MegaMoeTrainTimerPassiveScope timer(timer_, MegaMoeTrainTimer::AIC_BW_DW1, dw1Expert_, 0U, 2U * a.ffn);
         if (dynamicExpert) {
-            cubeGemm->RunWeightDynamic(params, cursor, a.transposeWeightGrad, a.fp32WeightGrad);
+            cubeGemm->RunWeightDynamic(params, cursor, a.transposeWeightGrad, a.fp32WeightGrad, firstSplit);
         } else {
             cubeGemm->RunWeightRange(params, dw1Job_, a.transposeWeightGrad, a.fp32WeightGrad);
         }

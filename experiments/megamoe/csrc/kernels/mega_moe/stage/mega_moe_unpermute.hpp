@@ -369,33 +369,46 @@ __aicore__ inline void UnpermuteFullTokenY(const TokenUnpermuteConfig& ctx, cons
         DataCopy(in[routed], shared[token * h], h);
         SetFlag<HardEvent::MTE2_V>(id);
     };
+    auto consume = [&](uint32_t s, uint64_t token) __aicore__ {
+        const auto id = s ? EVENT_ID1 : EVENT_ID0;
+        const uint32_t offset = s * kUnpermuteTokenSlotBytes;
+        LocalTensor<bfloat16_t> in{TPosition::VECIN, offset, inputs};
+        LocalTensor<bfloat16_t> out{TPosition::VECOUT, offset + inputs * 2U, h};
+        WaitFlag<HardEvent::MTE2_V>(id);
+        WaitFlag<HardEvent::MTE3_V>(id);
+        auto* src = reinterpret_cast<__ubuf__ bfloat16_t*>(in.GetPhyAddr());
+        auto* dst = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
+        __VEC_SCOPE__ { ReduceRoutedSharedPairY(dst, src, h, k); }
+        SetFlag<HardEvent::V_MTE2>(id);
+        SetFlag<HardEvent::V_MTE3>(id);
+        WaitFlag<HardEvent::V_MTE3>(id);
+        DataCopy(output[token * h], out, h);
+        SetFlag<HardEvent::MTE3_V>(id);
+    };
     uint32_t slot = 0U;
+    bool hasIssued = false;
+    uint64_t curToken = 0U;
     for (uint32_t g = 0; g < groups; ++g) {
         const uint32_t base = g * rows;
         const uint32_t count = Min(common.tokenNum - base, rows);
         const WorkRange r = TilingByJobContext(count, ctx.job.jobIndex, ctx.job.totalJobs, 1U);
         if (r.count == 0U) continue;
-        issue(slot, base + r.start, g, true);
-        for (uint32_t i = 0; i < r.count; ++i, slot ^= 1U) {
-            const uint64_t token = base + r.start + i;
-            if (i + 1U < r.count) {
-                issue(slot ^ 1U, token + 1U, g, false);
+        for (uint32_t i = 0; i < r.count; ++i) {
+            const uint64_t nextToken = base + r.start + i;
+            if (!hasIssued) {
+                issue(slot, nextToken, g, true);
+                curToken = nextToken;
+                hasIssued = true;
+                continue;
             }
-            const auto id = slot ? EVENT_ID1 : EVENT_ID0;
-            const uint32_t offset = slot * kUnpermuteTokenSlotBytes;
-            LocalTensor<bfloat16_t> in{TPosition::VECIN, offset, inputs};
-            LocalTensor<bfloat16_t> out{TPosition::VECOUT, offset + inputs * 2U, h};
-            WaitFlag<HardEvent::MTE2_V>(id);
-            WaitFlag<HardEvent::MTE3_V>(id);
-            auto* src = reinterpret_cast<__ubuf__ bfloat16_t*>(in.GetPhyAddr());
-            auto* dst = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
-            __VEC_SCOPE__ { ReduceRoutedSharedPairY(dst, src, h, k); }
-            SetFlag<HardEvent::V_MTE2>(id);
-            SetFlag<HardEvent::V_MTE3>(id);
-            WaitFlag<HardEvent::V_MTE3>(id);
-            DataCopy(output[token * h], out, h);
-            SetFlag<HardEvent::MTE3_V>(id);
+            issue(slot ^ 1U, nextToken, g, i == 0U);
+            consume(slot, curToken);
+            slot ^= 1U;
+            curToken = nextToken;
         }
+    }
+    if (hasIssued) {
+        consume(slot, curToken);
     }
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
