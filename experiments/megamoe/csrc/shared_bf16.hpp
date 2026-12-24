@@ -67,15 +67,18 @@ struct SharedBF16Launch {
             inputs.RecordIfForeign(tensor);
             return reinterpret_cast<uint64_t>(tensor.data_ptr());
         };
-        // Routed MXFP8 forward only needs output, two quantized scratch
-        // pairs, and wave flags. Their addresses stay local to this launch.
+        const auto& saved = tensors[3];
+        const bool packedGateUp = saved.defined() && saved.scalar_type() == torch::kUInt8;
+        // Packed saved state cannot double as the BF16 projection workspace.
+        // Align each region exactly as allocate() does below.
         const int64_t waveLines = blocks > 0
             ? static_cast<int64_t>(MegaMoeImpl::SharedWaveFlag::Count) * blocks + CeilDiv(m, int64_t{256}) : 0;
         const auto bytesFor = [](int64_t bytes) { return AlignUp(bytes, int64_t{512}); };
         const bool useArena = useRoutedQuantizedX && blocks > 0;
         uint64_t next = 0;
         if (useArena) {
-            const auto bytes = bytesFor(2 * m * h) + bytesFor(m * h) + bytesFor(m * h / 32) +
+            const auto bytes = (packedGateUp ? bytesFor(4 * m * f) : 0) +
+                               bytesFor(2 * m * h) + bytesFor(m * h) + bytesFor(m * h / 32) +
                                bytesFor(m * f) + bytesFor(m * f / 32) +
                                bytesFor(waveLines * MegaMoeImpl::INT_CACHELINE * int64_t{4});
             next = reinterpret_cast<uint64_t>(
@@ -105,8 +108,7 @@ struct SharedBF16Launch {
             args.w1 = input(1, {1, 2 * f, h}, "shared_l1_weights");
             args.w2 = input(2, {1, h, f}, "shared_l2_weights");
         }
-        const auto& saved = tensors[3];
-        if (saved.defined() && saved.scalar_type() == torch::kUInt8) {
+        if (packedGateUp) {
             CheckTensor(saved, 1, "shared MXFP8 Gate/Up");
             const int64_t elements = m * f;
             const int64_t bytes = 2 * elements + 2 * (elements / 32) + (limit > 0 ? 3 * (elements / 8) : 0);
